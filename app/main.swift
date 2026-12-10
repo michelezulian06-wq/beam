@@ -82,9 +82,29 @@ struct HubEvent: Decodable, Identifiable, Hashable {
     var file: String?
     var id: Int { n }
     var date: Date { Date(timeIntervalSince1970: t / 1000) }
+
+    /* una riga strana nel registro dell'hub non deve spegnere il pannello */
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        n = try c.decode(Int.self, forKey: .n)
+        t = (try? c.decode(Double.self, forKey: .t)) ?? 0
+        session = (try? c.decode(String.self, forKey: .session)) ?? "?"
+        profile = try? c.decodeIfPresent(String.self, forKey: .profile)
+        op = (try? c.decode(String.self, forKey: .op)) ?? "?"
+        what = try? c.decodeIfPresent(String.self, forKey: .what)
+        status = (try? c.decode(String.self, forKey: .status)) ?? "ok"
+        ms = try? c.decodeIfPresent(Int.self, forKey: .ms)
+        error = try? c.decodeIfPresent(String.self, forKey: .error)
+        url = try? c.decodeIfPresent(String.self, forKey: .url)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
+        note = try? c.decodeIfPresent(String.self, forKey: .note)
+        thumb = try? c.decodeIfPresent(Bool.self, forKey: .thumb)
+        file = try? c.decodeIfPresent(String.self, forKey: .file)
+    }
+    enum CodingKeys: String, CodingKey { case n, t, session, profile, op, what, status, ms, error, url, title, note, thumb, file }
 }
 
-struct DirectState: Decodable {
+struct DirectState: Decodable, Equatable {
     var available: Bool
     var connected: Bool
     var waiting: Bool
@@ -104,7 +124,7 @@ struct Pick: Decodable, Identifiable, Hashable {
     var host: String { URL(string: url)?.host ?? url }
 }
 
-struct HubState: Decodable {
+struct HubState: Decodable, Equatable {
     var version: String
     var pid: Int
     var port: Int
@@ -312,6 +332,7 @@ final class Store: ObservableObject {
     private let thumbCache = NSCache<NSNumber, NSImage>()
 
     private var notified = Set<Int>()
+    private var pollingSessions = false
     private var started = false
     private var startingHub = false
 
@@ -358,8 +379,12 @@ final class Store: ObservableObject {
             var tick = 0
             while true {
                 await poll()
-                if tick % 4 == 0 { await pollSessions() }
-                if tick % 30 == 0 { await pollChrome() }
+                /* lenti (Chrome che chiede «Consenti»): mai davanti alle conferme */
+                if tick % 4 == 0 && !pollingSessions {
+                    pollingSessions = true
+                    Task { await self.pollSessions(); self.pollingSessions = false }
+                }
+                if tick % 30 == 0 { Task { await self.pollChrome() } }
                 tick += 1
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -369,17 +394,29 @@ final class Store: ObservableObject {
     func poll() async {
         do {
             let s = try await hub.state()
-            state = s
-            hubDown = false
-            oldHub = nil
+            /* un hub nuovo ricomincia a contare: avvisi e immagini di prima non valgono più */
+            if let old = state, old.pid != s.pid { notified.removeAll(); thumbCache.removeAllObjects() }
+            if state != s { state = s }
+            if hubDown { hubDown = false }
+            if oldHub != nil { oldHub = nil }
             notifyApprovals(s.approvals)
+            let n = s.approvals.count + Chats.shared.list.filter { $0.unread }.count
+            let badge = n > 0 ? "\(n)" : nil
+            if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
         } catch {
-            state = nil
             if let h = await hub.health() {
-                // risponde, ma non è l'hub di questa app
                 hubDown = false
-                oldHub = (h["version"] as? String) ?? "vecchio"
+                let v = (h["version"] as? String) ?? "vecchio"
+                if v == Paths.bundledVersion {
+                    /* è l'hub giusto: è la risposta che non si legge */
+                    lastError = "Risposta dell'hub non leggibile: \(error.localizedDescription)"
+                } else {
+                    // risponde, ma non è l'hub di questa app
+                    state = nil
+                    oldHub = v
+                }
             } else {
+                state = nil
                 hubDown = true
                 oldHub = nil
                 if !startingHub { Task { await ensureHub() } }
@@ -466,6 +503,9 @@ final class Store: ObservableObject {
         await pollSessions()
     }
 
+    /// apre (o riapre) la finestra principale; lo imposta una vista che ha openWindow
+    var openMain: (() -> Void)?
+
     func approve(_ a: Approval, _ allow: Bool) {
         Task {
             await hub.approve(a.id, allow)
@@ -519,6 +559,7 @@ final class Store: ObservableObject {
     // MARK: pausa
 
     func setPause(_ on: Bool) {
+        if on { Chats.shared.stopAll() }
         Task {
             if await hub.pause(on) {
                 say(on ? "Beam in pausa: Claude non può più toccare le pagine" : "Beam ripreso")
@@ -619,7 +660,7 @@ final class Store: ObservableObject {
                 : a.isAccess ? "Profilo «\(a.label)» · sessione \(a.session)\(a.url.map { " · " + $0 } ?? "")"
                 : "Clic su «\(a.label)» · \(a.profile ?? "") · sessione \(a.session)"
             c.categoryIdentifier = a.isHandoff ? "HANDOFF" : "APPROVAL"
-            c.userInfo = ["id": a.id]
+            c.userInfo = ["id": a.id, "session": a.session]
             c.sound = .default
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "approval-\(a.id)", content: c, trigger: nil))
             NSApp.requestUserAttention(.criticalRequest)
@@ -728,12 +769,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             UNNotificationCategory(identifier: "HANDOFF", actions: [go, stop], intentIdentifiers: [])
         ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+        /* se `claude` muore prima di leggere il messaggio, la scrittura non deve chiudere l'app */
+        signal(SIGPIPE, SIG_IGN)
         HotKey.register()
         Task { @MainActor in Store.shared.start() }
         if let dir = ProcessInfo.processInfo.environment["BEAM_SHOT"] { Task { @MainActor in await Snapshot.run(dir) } }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /* le risposte in corso si fermano con l'app, invece di restare orfane */
+    func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated {
+            Chats.shared.stopAll()
+            /* la modalità immagini non tocca le chat vere */
+            if ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil { Chats.shared.save() }
+        }
+    }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -744,18 +796,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let id = response.notification.request.content.userInfo["id"] as? Int
         let action = response.actionIdentifier
+        let chat = (response.notification.request.content.userInfo["chat"] as? String).flatMap(UUID.init)
+        let session = response.notification.request.content.userInfo["session"] as? String
         Task { @MainActor in
-            if let id, action == "APPROVE" { Store.shared.approve(id: id, true) }
+            if let chat, Chats.shared.get(chat) != nil { Store.shared.nav = .chat(chat); AppDelegate.showMainWindow() }
+            else if let id, action == "APPROVE" { Store.shared.approve(id: id, true) }
             else if let id, action == "REFUSE" { Store.shared.approve(id: id, false) }
-            else { AppDelegate.showMainWindow() }
+            else {
+                if let session, let c = Chats.shared.list.first(where: { $0.beamSession == session }) { Store.shared.nav = .chat(c.id) }
+                AppDelegate.showMainWindow()
+            }
         }
         completionHandler()
     }
 
-    static func showMainWindow() {
+    @MainActor static func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "Beam" }) {
+        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("main") == true }) {
+            if w.isMiniaturized { w.deminiaturize(nil) }
             w.makeKeyAndOrderFront(nil)
+        } else {
+            Store.shared.openMain?()
         }
     }
 }
@@ -877,6 +938,13 @@ struct ApprovalCard: View {
                      : "Clic su «\(a.label)»")
                     .font(compact ? .callout.weight(.semibold) : .headline).lineLimit(3)
             }
+            if let owner = Chats.shared.list.first(where: { $0.beamSession == a.session }),
+               store.nav != .chat(owner.id) {
+                Button { store.nav = .chat(owner.id) } label: {
+                    Label("dalla chat «\(owner.title)»", systemImage: "text.bubble").font(.caption)
+                }
+                .buttonStyle(.link)
+            }
             if a.isTool {
                 Text(a.label).font(.callout.monospaced()).lineLimit(compact ? 3 : 8).textSelection(.enabled)
                     .padding(8).frame(maxWidth: .infinity, alignment: .leading)
@@ -890,7 +958,7 @@ struct ApprovalCard: View {
                     Label(a.isHandoff ? "Continua" : (a.isAccess || a.isTool) ? "Consenti" : "Approva", systemImage: a.isHandoff ? "arrow.right" : "checkmark")
                 }
                     .buttonStyle(.borderedProminent).tint(.green)
-                    .keyboardShortcut(compact ? nil : .defaultAction)
+                    .help(a.isTool ? "Consenti questo comando" : "")
                 Button(role: .destructive) { store.approve(a, false) } label: {
                     Label(a.isHandoff ? "Annulla" : "Rifiuta", systemImage: "xmark")
                 }
@@ -959,6 +1027,9 @@ enum Nav: Hashable {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chats = Chats.shared
+    @Environment(\.openWindow) private var openWindow
+    @State private var renaming: ChatSession?
+    @State private var renameText = ""
 
     private var selection: Binding<Nav?> {
         Binding(get: { store.nav }, set: { if let s = $0 { store.nav = s } })
@@ -982,6 +1053,7 @@ struct RootView: View {
                             .contextMenu {
                                 if let w = c.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
                                 if c.running { Button("Ferma la risposta") { c.stop() } }
+                                Button("Rinomina…") { renameText = c.title; renaming = c }
                                 Divider()
                                 Button("Chiudi la chat") { chats.close(c) }
                             }
@@ -1031,6 +1103,17 @@ struct RootView: View {
                 }
             }
             .animation(.easeOut(duration: 0.2), value: store.flash ?? store.lastError)
+            .alert("Rinomina la chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("Titolo", text: $renameText)
+                Button("Rinomina") {
+                    let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let c = renaming, !t.isEmpty { c.title = t; chats.save() }
+                    renaming = nil
+                }
+                Button("Annulla", role: .cancel) { renaming = nil }
+            }
+            .onAppear(perform: growWindowOnce)
+            .onAppear { store.openMain = { openWindow(id: "main") } }
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     Button { store.togglePause() } label: {
@@ -1042,6 +1125,21 @@ struct RootView: View {
                     .disabled(store.hubDown || store.oldHub != nil)
                 }
             }
+        }
+    }
+
+    /* chi aveva la finestra piccola di prima la ritrova grande, una volta */
+    func growWindowOnce() {
+        let key = "beam.window.grown.1"
+        guard !UserDefaults.standard.bool(forKey: key), ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            guard let w = NSApp.windows.first(where: { $0.identifier?.rawValue.hasPrefix("main") == true }),
+                  let screen = w.screen?.visibleFrame else { return }
+            UserDefaults.standard.set(true, forKey: key)
+            guard w.frame.width < 1200 || w.frame.height < 780 else { return }
+            let size = NSSize(width: min(1320, screen.width - 40), height: min(880, screen.height - 40))
+            w.setFrame(NSRect(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2, width: size.width, height: size.height),
+                       display: true, animate: true)
         }
     }
 
@@ -1228,6 +1326,7 @@ struct CredentialsView: View {
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var loginItem = LoginItem.enabled
+    @State private var nodeFound = ""
 
     var body: some View {
         Form {
@@ -1279,8 +1378,9 @@ struct SettingsView: View {
                 LabeledContent("Versione nell'app", value: Paths.bundledVersion ?? "—")
                 HStack {
                     TextField("Percorso di node (vuoto = automatico)", text: $store.nodePath)
-                        .onSubmit { store.saveConfig() }
-                    Text(Paths.node(configured: store.nodePath) ?? "non trovato").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        .onSubmit { store.saveConfig(); nodeFound = Paths.node(configured: store.nodePath) ?? "non trovato" }
+                        .onAppear { nodeFound = Paths.node(configured: store.nodePath) ?? "non trovato" }
+                    Text(nodeFound).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
                 HStack {
                     Spacer()
@@ -1386,6 +1486,7 @@ struct MenuPanel: View {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+
     func sendQuick() {
         let q = quick.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty, !store.paused else { return }
@@ -1419,6 +1520,17 @@ struct MenuChatRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+}
+
+/* l'icona nella barra dei menu; c'è sempre, quindi da qui si può riaprire la finestra */
+struct MenuBarIcon: View {
+    @ObservedObject var store: Store
+    @Environment(\.openWindow) private var openWindow
+    var body: some View {
+        Image(systemName: store.approvals.isEmpty ? (store.hubDown ? "bolt.horizontal.circle" : "bolt.horizontal.circle.fill")
+                                                 : "exclamationmark.circle.fill")
+            .onAppear { if store.openMain == nil { store.openMain = { openWindow(id: "main") } } }
     }
 }
 
@@ -1456,6 +1568,10 @@ struct BeamApp: App {
                 Divider()
                 Button("Panoramica") { Store.shared.nav = .overview }
                     .keyboardShortcut("0")
+                ForEach(1...9, id: \.self) { i in
+                    Button("Chat \(i)") { Chats.shared.select(index: i - 1) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(i)")))
+                }
                 Button(Store.shared.paused ? "Riprendi Beam" : "Ferma Claude") { Store.shared.togglePause() }
             }
         }
@@ -1470,8 +1586,7 @@ struct BeamApp: App {
         MenuBarExtra {
             MenuPanel().environmentObject(store).tint(BeamTheme.accent)
         } label: {
-            Image(systemName: store.approvals.isEmpty ? (store.hubDown ? "bolt.horizontal.circle" : "bolt.horizontal.circle.fill")
-                                                     : "exclamationmark.circle.fill")
+            MenuBarIcon(store: store)
         }
         .menuBarExtraStyle(.window)
     }

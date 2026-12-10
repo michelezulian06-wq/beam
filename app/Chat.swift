@@ -9,6 +9,7 @@
 import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
+import ImageIO
 
 // MARK: - Modello
 
@@ -24,6 +25,27 @@ struct ChatItem: Identifiable, Codable, Hashable {
     var arg: String?
     var done = false
     var images: [String]?      // foto di riferimento allegate (percorsi in ~/.beam/lavoro/allegati)
+
+    init(kind: Kind, text: String, detail: String? = nil, ok: Bool = true, toolId: String? = nil,
+         tool: String? = nil, arg: String? = nil, done: Bool = false, images: [String]? = nil) {
+        self.kind = kind; self.text = text; self.detail = detail; self.ok = ok; self.toolId = toolId
+        self.tool = tool; self.arg = arg; self.done = done; self.images = images
+    }
+
+    /* tollerante: un campo nuovo o mancante non fa perdere la cronologia */
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .info
+        text = (try? c.decode(String.self, forKey: .text)) ?? ""
+        detail = try? c.decodeIfPresent(String.self, forKey: .detail)
+        ok = (try? c.decode(Bool.self, forKey: .ok)) ?? true
+        toolId = try? c.decodeIfPresent(String.self, forKey: .toolId)
+        tool = try? c.decodeIfPresent(String.self, forKey: .tool)
+        arg = try? c.decodeIfPresent(String.self, forKey: .arg)
+        done = (try? c.decode(Bool.self, forKey: .done)) ?? true
+        images = try? c.decodeIfPresent([String].self, forKey: .images)
+    }
 }
 
 @MainActor
@@ -40,6 +62,11 @@ final class ChatSession: ObservableObject, Identifiable {
     @Published var unread = false { didSet { Chats.shared.objectWillChange.send() } }
     @Published var draft = ""
     @Published var attachments: [String] = []
+    /// la cartella da cui parte Claude: le conversazioni si ritrovano solo da lì (--resume)
+    var cwd: String
+
+    private var lastPrompt = ""
+    private var retriedResume = false
 
     private var proc: Process?
     private var buffer = Data()
@@ -54,21 +81,27 @@ final class ChatSession: ObservableObject, Identifiable {
         self.profile = profile
         beamSession = "app-" + String(UUID().uuidString.prefix(6)).lowercased()
         updated = Date()
+        cwd = ChatSession.workDir
     }
+
+    static var workDir: String { Paths.beamHome.appendingPathComponent("lavoro").path }
 
     struct Saved: Codable {
         var id: UUID, title: String, items: [ChatItem], profile: String
         var claudeSession: String?, beamSession: String, updated: Date
+        var cwd: String?
     }
 
     init(_ s: Saved) {
         id = s.id; title = s.title; profile = s.profile
         claudeSession = s.claudeSession; beamSession = s.beamSession; updated = s.updated
+        /* le chat di prima della 1.14.1 partivano dalla cartella Inizio */
+        cwd = s.cwd ?? (s.claudeSession != nil ? FileManager.default.homeDirectoryForCurrentUser.path : ChatSession.workDir)
         /* una risposta interrotta dalla chiusura dell'app non è più in corso */
         items = s.items.map { var i = $0; i.done = true; return i }
     }
 
-    var saved: Saved { Saved(id: id, title: title, items: items, profile: profile, claudeSession: claudeSession, beamSession: beamSession, updated: updated) }
+    var saved: Saved { Saved(id: id, title: title, items: items, profile: profile, claudeSession: claudeSession, beamSession: beamSession, updated: updated, cwd: cwd) }
 
     var store: Store { Store.shared }
     var target: BeamProfile? { store.profile(profile) ?? (profile.isEmpty ? store.defaultTarget : nil) }
@@ -91,6 +124,13 @@ final class ChatSession: ObservableObject, Identifiable {
                 " come riferimento: " + images.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
         }
         updated = Date()
+        lastPrompt = prompt
+        retriedResume = false
+        run(prompt)
+        Chats.shared.save()
+    }
+
+    private func run(_ prompt: String) {
         var args = ["-p", "--output-format", "stream-json", "--verbose",
                     "--allowedTools", ChatSession.allowed,
                     "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
@@ -100,7 +140,13 @@ final class ChatSession: ObservableObject, Identifiable {
         stopped = false
         status = "Legge la richiesta"
         launch(args, stdin: prompt)
-        Chats.shared.save()
+    }
+
+    /* manda di nuovo l'ultimo messaggio (dopo un errore) */
+    func retry() {
+        guard !running, let last = items.last(where: { $0.kind == .user }) else { return }
+        items.removeAll { $0.kind == .error }
+        send(last.text, images: last.images ?? [])
     }
 
     /* senza chiedere: Beam, leggere, e i comandi che guardano soltanto;
@@ -111,6 +157,8 @@ final class ChatSession: ObservableObject, Identifiable {
         .joined(separator: ",")
 
     func stop() {
+        /* le sue richieste di permesso in sospeso non servono più */
+        for a in store.approvals where a.session == beamSession && a.isTool { store.approve(a, false) }
         guard running else { return }
         stopped = true
         proc?.terminate()
@@ -173,31 +221,55 @@ final class ChatSession: ObservableObject, Identifiable {
         p.environment = env
         /* non la cartella Inizio: cercando file lì, macOS chiederebbe a Beam
            l'accesso a Musica, Foto, Documenti… */
-        p.currentDirectoryURL = Paths.beamHome.appendingPathComponent("lavoro")
+        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
         p.standardInput = inp
         buffer = Data()
         stderr = ""
+        launchId += 1
+        let me = launchId
+        outEOF = false
+        exitCode = nil
+        /* l'uscita del processo e la fine dell'output arrivano in ordine
+           sparso: la risposta si chiude solo quando ci sono tutte e due */
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.take(d) } }
+            if d.isEmpty { h.readabilityHandler = nil }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.launchId == me else { return }
+                    if d.isEmpty { self.outEOF = true; self.maybeFinish() } else { self.take(d) }
+                }
+            }
         }
         err.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.stderr += String(decoding: d, as: UTF8.self) } }
+            if d.isEmpty { h.readabilityHandler = nil; return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self, self.launchId == me else { return }
+                    self.stderr += String(decoding: d, as: UTF8.self)
+                    if self.stderr.count > 20000 { self.stderr = String(self.stderr.suffix(8000)) }
+                }
+            }
         }
         p.terminationHandler = { [weak self] pr in
             let code = pr.terminationStatus
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    out.fileHandleForReading.readabilityHandler = nil
-                    err.fileHandleForReading.readabilityHandler = nil
-                    guard let self else { return }
-                    self.take(out.fileHandleForReading.readDataToEndOfFile())
-                    if !self.buffer.isEmpty { self.line(String(decoding: self.buffer, as: UTF8.self)); self.buffer = Data() }
-                    self.finish(code)
+                    guard let self, self.launchId == me else { return }
+                    self.exitCode = code
+                    self.maybeFinish()
+                    /* un processo figlio che tiene aperto l'output non deve bloccare la chat */
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                        MainActor.assumeIsolated {
+                            guard self.launchId == me, self.running else { return }
+                            self.outEOF = true
+                            self.maybeFinish()
+                        }
+                    }
                 }
             }
         }
@@ -205,15 +277,44 @@ final class ChatSession: ObservableObject, Identifiable {
             try p.run()
             proc = p
             running = true
-            inp.fileHandleForWriting.write(Data(stdin.utf8))
-            try? inp.fileHandleForWriting.close()
+            let w = inp.fileHandleForWriting
+            let data = Data(stdin.utf8)
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? w.write(contentsOf: data)
+                try? w.close()
+            }
         } catch {
             items.append(ChatItem(kind: .error, text: "Non riesco ad avviare Claude: \(error.localizedDescription)"))
         }
     }
 
+    private var launchId = 0
+    private var outEOF = false
+    private var exitCode: Int32?
+
+    private func maybeFinish() {
+        guard running, outEOF, let code = exitCode else { return }
+        if !buffer.isEmpty { line(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
+        finish(code)
+    }
+
     private func finish(_ code: Int32) {
-        for i in items.indices where items[i].kind == .tool && !items[i].done { items[i].done = true }
+        /* un passo rimasto a metà non è riuscito */
+        for i in items.indices where items[i].kind == .tool && !items[i].done {
+            items[i].done = true
+            if stopped || code != 0 || !gotResult { items[i].ok = false; items[i].detail = items[i].detail ?? "interrotto" }
+        }
+        /* la conversazione da riprendere non c'è più: si riparte, una volta */
+        if !gotResult && !stopped && claudeSession != nil && !retriedResume && stderr.contains("No conversation found") {
+            retriedResume = true
+            claudeSession = nil
+            cwd = ChatSession.workDir
+            items.append(ChatItem(kind: .info, text: "La conversazione di prima non si trova più: Claude riparte senza ricordare i messaggi precedenti"))
+            running = false
+            proc = nil
+            run(lastPrompt)
+            return
+        }
         if !gotResult {
             if stopped {
                 items.append(ChatItem(kind: .info, text: "Fermato da te"))
@@ -228,7 +329,10 @@ final class ChatSession: ObservableObject, Identifiable {
         proc = nil
         status = ""
         updated = Date()
-        if Store.shared.nav != .chat(id) || !NSApp.isActive { unread = true }
+        if Store.shared.nav != .chat(id) || !NSApp.isActive {
+            unread = true
+            if !stopped { Notify.answered(self) }
+        }
         Chats.shared.save()
     }
 
@@ -247,6 +351,8 @@ final class ChatSession: ObservableObject, Identifiable {
     private func line(_ l: String) {
         guard let d = l.data(using: .utf8),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
+        /* i passi di un sotto-agente non sono la risposta di Claude */
+        if j["parent_tool_use_id"] is String { return }
         switch j["type"] as? String {
         case "system":
             if let s = j["session_id"] as? String { claudeSession = s }
@@ -322,19 +428,26 @@ final class Chats: ObservableObject {
     func load() {
         guard !loaded else { return }
         loaded = true
-        guard let d = try? Data(contentsOf: file),
-              let saved = try? JSONDecoder().decode([ChatSession.Saved].self, from: d) else { return }
-        list = saved.map { ChatSession($0) }
+        guard let d = try? Data(contentsOf: file) else { return }
+        do {
+            let saved = try JSONDecoder().decode([ChatSession.Saved].self, from: d)
+            list = saved.sorted { $0.updated > $1.updated }.map { ChatSession($0) }
+        } catch {
+            /* un file che non si legge non si sovrascrive: resta da parte */
+            let bak = file.deletingLastPathComponent().appendingPathComponent("chats-\(Int(Date().timeIntervalSince1970)).bak.json")
+            try? FileManager.default.moveItem(at: file, to: bak)
+            Store.shared.lastError = "Le chat salvate non si leggono: il file è stato messo da parte (\(bak.lastPathComponent))"
+        }
     }
 
     func save() {
-        let keep = list.filter { !$0.isEmpty }.prefix(40).map { s -> ChatSession.Saved in
+        let keep = list.filter { !$0.isEmpty }.sorted { $0.updated > $1.updated }.prefix(60).map { s -> ChatSession.Saved in
             var x = s.saved
             if x.items.count > 400 { x.items = Array(x.items.suffix(400)) }
             return x
         }
         try? FileManager.default.createDirectory(at: Paths.beamHome, withIntermediateDirectories: true)
-        if let d = try? JSONEncoder().encode(Array(keep)) { try? d.write(to: file) }
+        if let d = try? JSONEncoder().encode(Array(keep)) { try? d.write(to: file, options: .atomic) }
     }
 
     func get(_ id: UUID) -> ChatSession? { list.first { $0.id == id } }
@@ -358,6 +471,10 @@ final class Chats: ObservableObject {
 
     func close(_ c: ChatSession) {
         c.stop()
+        /* le foto allegate erano solo per questa chat */
+        for p in c.items.flatMap({ $0.images ?? [] }) + c.attachments where p.hasPrefix(Attach.dir.path) {
+            try? FileManager.default.removeItem(atPath: p)
+        }
         if c.window != nil { Task { await Store.shared.run("chat-end", ["op": "end", "session": c.beamSession, "quiet": true]) } }
         let wasOpen = Store.shared.nav == .chat(c.id)
         let i = list.firstIndex { $0.id == c.id } ?? 0
@@ -368,6 +485,13 @@ final class Chats: ObservableObject {
         save()
     }
 
+    func select(index: Int) {
+        guard list.indices.contains(index) else { return }
+        Store.shared.nav = .chat(list[index].id)
+    }
+
+    func stopAll() { for c in list where c.running { c.stop() } }
+
     func select(offset: Int) {
         guard !list.isEmpty else { return }
         var i = 0
@@ -375,6 +499,24 @@ final class Chats: ObservableObject {
             i = (cur + offset + list.count) % list.count
         }
         Store.shared.nav = .chat(list[i].id)
+    }
+}
+
+// MARK: - Notifica "Claude ha risposto"
+
+import UserNotifications
+
+@MainActor
+enum Notify {
+    static func answered(_ c: ChatSession) {
+        let n = UNMutableNotificationContent()
+        n.title = c.waitingApproval ? "Claude aspetta te" : "Claude ha risposto"
+        let line = c.items.last { $0.kind == .assistant || $0.kind == .error }?.text
+            .split(separator: "\n").first.map(String.init)?.replacingOccurrences(of: "**", with: "") ?? ""
+        n.body = c.title + (line.isEmpty ? "" : " — " + line)
+        n.userInfo = ["chat": c.id.uuidString]
+        n.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "chat-" + c.id.uuidString, content: n, trigger: nil))
     }
 }
 
@@ -411,8 +553,25 @@ enum Attach {
         let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
         let files = urls.compactMap { add(file: $0) }
         if !files.isEmpty { return files }
-        if pb.string(forType: .string) == nil, let img = NSImage(pasteboard: pb), let p = save(img) { return [p] }
-        return []
+        /* un'immagine vera (png/tiff); il testo con un'anteprima (Word, Pages) resta testo */
+        guard pb.availableType(from: [.png, .tiff]) != nil, let img = NSImage(pasteboard: pb) else { return [] }
+        let str = pb.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard str.isEmpty || str.hasPrefix("http") || str.hasPrefix("data:image") else { return [] }
+        return save(img).map { [$0] } ?? []
+    }
+
+    /* anteprime piccole, fatte una volta */
+    private static let thumbs = NSCache<NSString, NSImage>()
+    static func thumb(_ path: String) -> NSImage? {
+        if let t = thumbs.object(forKey: path as NSString) { return t }
+        guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                                                   kCGImageSourceThumbnailMaxPixelSize: 400,
+                                                                   kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        else { return nil }
+        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        thumbs.setObject(img, forKey: path as NSString)
+        return img
     }
 
     static func choose() -> [String] {
@@ -432,7 +591,12 @@ enum Attach {
                 any = true
                 _ = p.loadObject(ofClass: URL.self) { url, _ in
                     guard let url else { return }
-                    DispatchQueue.main.async { MainActor.assumeIsolated { if let path = add(file: url) { chat.attachments.append(path) } } }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            if let path = add(file: url) { chat.attachments.append(path) }
+                            else { Store.shared.say("«\(url.lastPathComponent)» non è un'immagine: si allegano solo foto") }
+                        }
+                    }
                 }
             } else if p.canLoadObject(ofClass: NSImage.self) {
                 any = true
@@ -455,7 +619,7 @@ struct AttachmentThumb: View {
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Group {
-                if let img = NSImage(contentsOfFile: path) {
+                if let img = Attach.thumb(path) {
                     Image(nsImage: img).resizable().scaledToFill()
                 } else {
                     Rectangle().fill(BeamTheme.panel).overlay(Image(systemName: "photo").foregroundStyle(.secondary))
@@ -481,7 +645,7 @@ struct AttachmentThumb: View {
 // MARK: - Come appare uno strumento
 
 enum ToolLook {
-    static func hidden(_ raw: String) -> Bool { raw == "ToolSearch" || raw == "TodoWrite" }
+    static func hidden(_ raw: String) -> Bool { raw == "ToolSearch" || raw == "TodoWrite" || raw.hasSuffix("beam_permit") }
 
     static func short(_ raw: String) -> String {
         if raw.hasPrefix("mcp__") { return raw.components(separatedBy: "__").last ?? raw }
@@ -513,7 +677,8 @@ enum ToolLook {
         "beam_scroll": ("Scorre", "arrow.up.and.down"), "beam_wait": ("Aspetta", "hourglass"), "beam_tabs": ("Guarda le schede", "square.on.square"),
         "beam_tab": ("Cambia scheda", "square.on.square"), "beam_info": ("Guarda dov'è", "info.circle"), "beam_end": ("Chiude la finestra", "xmark.circle"),
         "beam_login": ("Fa il login", "key"), "beam_check": ("Spunta", "checkmark.square"), "beam_hover": ("Passa sopra", "cursorarrow"),
-        "beam_upload": ("Carica un file", "arrow.up.doc"), "beam_eval": ("Esegue codice nella pagina", "curlybraces"),
+        "beam_upload": ("Carica un file", "arrow.up.doc"), "beam_html": ("Legge l'HTML", "chevron.left.forwardslash.chevron.right"),
+        "beam_outline": ("Guarda la struttura", "list.bullet.indent"), "beam_viewport": ("Cambia la misura della finestra", "rectangle.expand.vertical"), "beam_eval": ("Esegue codice nella pagina", "curlybraces"),
         "Read": ("Legge un file", "doc.text"), "Glob": ("Cerca file", "magnifyingglass"), "Grep": ("Cerca nei file", "magnifyingglass"),
         "Write": ("Scrive un file", "square.and.pencil"), "Edit": ("Modifica un file", "square.and.pencil"), "Bash": ("Esegue un comando", "terminal"),
         "WebSearch": ("Cerca sul web", "magnifyingglass"), "WebFetch": ("Legge una pagina web", "doc.richtext"),
@@ -551,7 +716,7 @@ struct ChatView: View {
                     VStack(alignment: .leading, spacing: 18) {
                         if chat.isEmpty { EmptyChat(chat: chat, focus: { focused = true }) }
                         ForEach(blocks) { b in
-                            BlockView(block: b, live: chat.running && b.id == blocks.last?.id)
+                            BlockView(block: b, chat: chat, live: chat.running && b.id == blocks.last?.id)
                         }
                         ForEach(store.approvals.filter { $0.session == chat.beamSession }) { ApprovalCard(a: $0) }
                         if chat.running && !(blocks.last?.isTools ?? false) {
@@ -566,6 +731,9 @@ struct ChatView: View {
                 .onChange(of: chat.items.count) { _, _ in withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) } }
                 .onChange(of: chat.items.last?.detail) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
+                .onChange(of: store.approvals.filter { $0.session == chat.beamSession }.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
+                }
             }
             Composer(chat: chat, focused: $focused, dropping: dropping)
         }
@@ -583,6 +751,7 @@ struct ChatView: View {
             }
         }
         .onAppear { chat.unread = false; focused = true }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in chat.unread = false }
     }
 
     /* i passi consecutivi diventano un solo riquadro */
@@ -607,6 +776,7 @@ struct ChatView: View {
 
 struct BlockView: View {
     let block: ChatView.Block
+    @ObservedObject var chat: ChatSession
     let live: Bool
     var body: some View {
         if block.isTools {
@@ -629,13 +799,17 @@ struct BlockView: View {
                     }
                 }
             case .assistant:
-                MarkdownText(text: it.text)
+                AnswerView(text: it.text)
             case .info:
                 Text(it.text).font(.caption).foregroundStyle(.tertiary)
             case .error:
                 VStack(alignment: .leading, spacing: 4) {
                     Label(it.text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(BeamTheme.stop)
                     if let d = it.detail, !d.isEmpty { Text(d).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
+                    if !chat.running && it.id == chat.items.last(where: { $0.kind == .error })?.id {
+                        Button { chat.retry() } label: { Label("Riprova", systemImage: "arrow.clockwise") }
+                            .controlSize(.small).padding(.top, 2)
+                    }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -644,6 +818,35 @@ struct BlockView: View {
                 EmptyView()
             }
         }
+    }
+}
+
+/* la risposta di Claude, con «Copia» al passaggio del mouse */
+struct AnswerView: View {
+    let text: String
+    @State private var hover = false
+    @State private var copied = false
+    var body: some View {
+        MarkdownText(text: text)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .bottomTrailing) {
+                if hover || copied {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        copied = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                    } label: {
+                        Label(copied ? "Copiato" : "Copia", systemImage: copied ? "checkmark" : "doc.on.doc").font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(.regularMaterial, in: Capsule())
+                    .offset(y: 26)
+                }
+            }
+            .padding(.bottom, 4)
+            .onHover { hover = $0 }
     }
 }
 
@@ -907,6 +1110,11 @@ struct Composer: View {
                 ProfileMenu(selection: $chat.profile)
                     .disabled(chat.running)
                     .help("Il profilo Chrome in cui lavora questa chat")
+                    .onChange(of: chat.profile) { old, new in
+                        /* la finestra era nel profilo di prima: si chiude, la prossima si apre nel nuovo */
+                        guard old != new, !old.isEmpty, chat.window != nil else { return }
+                        Task { await store.run("chat-end", ["op": "end", "session": chat.beamSession, "quiet": true]) }
+                    }
                 ModeMenu()
                 Spacer()
                 if store.paused {
@@ -921,7 +1129,8 @@ struct Composer: View {
                             .background(Circle().fill(Color.primary.opacity(0.85)))
                             .foregroundStyle(Color(nsColor: .windowBackgroundColor))
                     }
-                    .buttonStyle(.plain).help("Ferma questa risposta")
+                    .buttonStyle(.plain).help("Ferma questa risposta (Esc)")
+                    .keyboardShortcut(.cancelAction)
                 } else {
                     Button(action: send) {
                         Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold))
@@ -942,9 +1151,11 @@ struct Composer: View {
                     style: StrokeStyle(lineWidth: dropping || focused.wrappedValue ? 1.5 : 1, dash: dropping ? [6, 4] : [])))
         .onAppear {
             /* ⌘V con un'immagine negli appunti: diventa un allegato */
+            guard pasteMonitor == nil else { return }
             pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chat] e in
                 guard e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                      e.charactersIgnoringModifiers == "v", focused.wrappedValue else { return e }
+                      e.charactersIgnoringModifiers == "v", focused.wrappedValue,
+                      e.window?.identifier?.rawValue.hasPrefix("main") == true else { return e }
                 let got = Attach.fromPasteboard()
                 if got.isEmpty { return e }
                 chat.attachments += got

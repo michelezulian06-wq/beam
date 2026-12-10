@@ -222,9 +222,13 @@ shell. In the Claude desktop app, `claude_desktop_config.json`:
 ```
 
 (an absolute path if the app does not see `~/.local/bin`; Cursor and VS Code
-take the same `command`). Tools: `beam_open`, `beam_snap`, `beam_fields`,
-`beam_text`, `beam_set`, `beam_do`, `beam_click`, `beam_fill`, `beam_shot`
-(returns the image) and `beam_command` for every other command. It runs the
+take the same `command`). Tools: `beam_open`, `beam_nav`, `beam_here`,
+`beam_snap`, `beam_fields`, `beam_text`, `beam_html`, `beam_outline`,
+`beam_set`, `beam_do`, `beam_click`, `beam_fill`, `beam_press`, `beam_select`,
+`beam_check`, `beam_hover`, `beam_wait`, `beam_scroll`, `beam_tabs`,
+`beam_viewport`, `beam_fetch`, `beam_state`, `beam_console`, `beam_network`,
+`beam_cookies`, `beam_handoff`, `beam_shot` (returns the image) and
+`beam_command` for every other command. It runs the
 CLI underneath, so the hub, the token and every guard are the same; calls run
 one at a time, in order; the setup commands (`server`, `extension`,
 `reloadext`) are not exposed; and it sends the working rules (ask before
@@ -260,7 +264,12 @@ bash app/build.sh        # → /Applications/Beam.app
   in, and the browser steps fold into one line ("4 passi nel browser") that
   opens on a click. Reference photos go with a message: the paperclip, drag them onto the
   chat, or ⌘V (a screenshot too); they are copied to `~/.beam/lavoro/allegati`
-  and Claude looks at them before answering. Chats survive a restart (`~/.beam/chats.json`). The sidebar
+  and Claude looks at them before answering. A tool Claude may not use on its
+  own (a `curl`, a file outside its folder) becomes an Allow / Refuse card in
+  the chat (`--permission-prompt-tool` → `beam_permit` → the hub); with the app
+  closed it is refused. A notification and the Dock badge say when a chat has
+  answered. Esc stops the answer, ⌘1…⌘9 switch chats, right click renames.
+  Chats survive a restart (`~/.beam/chats.json`). The sidebar
   shows which chat is working, waiting for you, or has answered. Also from
   the menu bar.
 - **Overview**: what Claude is doing or waiting for, the chats, the open

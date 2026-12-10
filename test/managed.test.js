@@ -226,6 +226,44 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   clearInterval(poll);
   fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({}));
 
+  /* Claude Code in the app asks the person through beam_permit */
+  const permitCall = (input) => new Promise((resolve) => {
+    const env = Object.assign({}, ENV, { BEAM_PERMIT: '1' });
+    const p = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'beam-mcp')], { env });
+    let o = '';
+    p.stdout.on('data', (d) => {
+      o += d;
+      const line = o.split('\n').find((l) => l.includes('"id":7'));
+      if (line) { p.kill(); resolve(JSON.parse(JSON.parse(line).result.content[0].text)); }
+    });
+    p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'beam_permit', arguments: input } }) + '\n');
+  });
+  const answer = async (allow) => {
+    let ap = null;
+    for (let i = 0; i < 50 && !ap; i++) {
+      await new Promise((res) => setTimeout(res, 200));
+      const s2 = await hub('/state', null, { 'x-beam-app': '1' });
+      ap = s2 && s2.approvals && s2.approvals.find((x) => x.kind === 'tool');
+    }
+    if (ap) await hub('/approve', { id: ap.id, allow });
+    return ap;
+  };
+  poll = setInterval(() => hub('/state', null, { 'x-beam-app': '1' }), 300);
+  await hub('/state', null, { 'x-beam-app': '1' });
+  let asked = permitCall({ tool_name: 'Bash', input: { command: 'curl -s https://example.com/' } });
+  const card = await answer(true);
+  let verdict = await asked;
+  ok('a tool Claude may not use becomes a card in the app', card && card.label === 'curl -s https://example.com/' && card.what === 'Bash', JSON.stringify(card));
+  ok('… and "Consenti" lets it run, input unchanged', verdict.behavior === 'allow' && verdict.updatedInput.command === 'curl -s https://example.com/', JSON.stringify(verdict));
+  asked = permitCall({ tool_name: 'WebFetch', input: { url: 'https://example.com/' } });
+  await answer(false);
+  verdict = await asked;
+  ok('"Rifiuta" denies it, with a reason for Claude', verdict.behavior === 'deny' && /refused/.test(verdict.message), JSON.stringify(verdict));
+  clearInterval(poll);
+  await new Promise((res) => setTimeout(res, 11000));
+  verdict = await permitCall({ tool_name: 'Bash', input: { command: 'ls' } });
+  ok('with the app closed it is denied at once', verdict.behavior === 'deny' && /not open/.test(verdict.message), JSON.stringify(verdict));
+
   r = await beam(['end']);
   ok('beam end closes the session', /session mt ended/.test(r.out), r.out);
 
