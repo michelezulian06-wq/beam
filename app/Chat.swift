@@ -84,7 +84,12 @@ final class ChatSession: ObservableObject, Identifiable {
         cwd = ChatSession.workDir
     }
 
-    static var workDir: String { Paths.beamHome.appendingPathComponent("lavoro").path }
+    /* come aprire claude dal Terminale: la cartella Inizio, con la tua memoria e i tuoi CLAUDE.md */
+    static var workDir: String { FileManager.default.homeDirectoryForCurrentUser.path }
+    static var scratchDir: String { Paths.beamHome.appendingPathComponent("lavoro").path }
+    var cwdName: String {
+        cwd == ChatSession.workDir ? "Inizio" : URL(fileURLWithPath: cwd).lastPathComponent
+    }
 
     struct Saved: Codable {
         var id: UUID, title: String, items: [ChatItem], profile: String
@@ -96,7 +101,7 @@ final class ChatSession: ObservableObject, Identifiable {
         id = s.id; title = s.title; profile = s.profile
         claudeSession = s.claudeSession; beamSession = s.beamSession; updated = s.updated
         /* le chat di prima della 1.14.1 partivano dalla cartella Inizio */
-        cwd = s.cwd ?? (s.claudeSession != nil ? FileManager.default.homeDirectoryForCurrentUser.path : ChatSession.workDir)
+        cwd = s.cwd ?? ChatSession.workDir
         /* una risposta interrotta dalla chiusura dell'app non è più in corso */
         items = s.items.map { var i = $0; i.done = true; return i }
     }
@@ -116,13 +121,19 @@ final class ChatSession: ObservableObject, Identifiable {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty, !running else { return }
         if profile.isEmpty || store.profile(profile) == nil, let d = store.defaultTarget { profile = d.beamName }
-        if items.isEmpty { title = ChatSession.titleFrom(text.isEmpty ? (images.count == 1 ? "Immagine di riferimento" : "\(images.count) immagini di riferimento") : text) }
-        items.append(ChatItem(kind: .user, text: text, images: images.isEmpty ? nil : images))
-        var prompt = text.isEmpty ? "Guarda le immagini che ti ho allegato." : text
-        if !images.isEmpty {
-            prompt += "\n\n[" + (images.count == 1 ? "Ti ho allegato un'immagine" : "Ti ho allegato \(images.count) immagini") +
-                " come riferimento: " + images.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
+        let pics = images.filter(Attach.isImage), other = images.filter { !Attach.isImage($0) }
+        if items.isEmpty {
+            title = ChatSession.titleFrom(!text.isEmpty ? text
+                : pics.isEmpty ? other.map { URL(fileURLWithPath: $0).lastPathComponent }.joined(separator: ", ")
+                : pics.count == 1 ? "Immagine di riferimento" : "\(pics.count) immagini di riferimento")
         }
+        items.append(ChatItem(kind: .user, text: text, images: images.isEmpty ? nil : images))
+        var prompt = text.isEmpty ? (pics.isEmpty ? "Guarda questi file." : "Guarda le immagini che ti ho allegato.") : text
+        if !pics.isEmpty {
+            prompt += "\n\n[" + (pics.count == 1 ? "Ti ho allegato un'immagine" : "Ti ho allegato \(pics.count) immagini") +
+                " come riferimento: " + pics.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
+        }
+        if !other.isEmpty { prompt += "\n\n" + other.map { Attach.quoted($0) }.joined(separator: " ") }
         updated = Date()
         lastPrompt = prompt
         retriedResume = false
@@ -133,9 +144,18 @@ final class ChatSession: ObservableObject, Identifiable {
     private func run(_ prompt: String) {
         var args = ["-p", "--output-format", "stream-json", "--verbose",
                     "--allowedTools", ChatSession.allowed,
+                    /* come nel tuo Terminale: le cose sicure le fa da solo, le rischiose le chiede */
+                    "--permission-mode", "auto",
                     "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
                     "--append-system-prompt", systemNote()]
         if let s = claudeSession { args += ["--resume", s] }
+        /* file e cartelle indicati fuori dalla cartella di lavoro */
+        let outside = Set(items.flatMap { $0.images ?? [] }.compactMap { p -> String? in
+            guard !p.hasPrefix(cwd + "/"), !p.hasPrefix(Attach.dir.path) else { return nil }
+            var dir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: p, isDirectory: &dir) ? (dir.boolValue ? p : (p as NSString).deletingLastPathComponent) : nil
+        })
+        if !outside.isEmpty { args += ["--add-dir"] + outside.sorted() }
         gotResult = false
         stopped = false
         status = "Legge la richiesta"
@@ -149,11 +169,15 @@ final class ChatSession: ObservableObject, Identifiable {
         send(last.text, images: last.images ?? [])
     }
 
-    /* senza chiedere: Beam, leggere, e i comandi che guardano soltanto;
-       il resto lo chiede a te nella chat (beam_permit) */
-    static let allowed = (["mcp__plugin_beam-chrome_beam", "Read", "Glob", "Grep",
+    /* senza nemmeno passare dal controllo della modalità auto: Beam, leggere,
+       cercare, le skill e i comandi che guardano soltanto. Il resto lo decide
+       la modalità auto; quello che resta da chiedere arriva a te nella chat (beam_permit) */
+    static let allowed = (["mcp__plugin_beam-chrome_beam", "Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch",
+                           "Skill", "TodoWrite", "Task", "Agent", "NotebookRead",
                            "Write(~/.beam/lavoro/**)", "Edit(~/.beam/lavoro/**)"] +
-        ["beam", "grep", "head", "tail", "sort", "uniq", "wc", "cat", "ls", "jq", "cut", "tr", "echo", "file"].map { "Bash(\($0):*)" })
+        ["beam", "grep", "rg", "head", "tail", "sort", "uniq", "wc", "cat", "ls", "jq", "cut", "tr", "echo", "file", "find",
+         "stat", "du", "df", "pwd", "which", "tree", "diff", "date", "git status", "git log", "git diff", "git show", "git branch",
+         "mkdir", "touch", "cp", "mdls", "plutil"].map { "Bash(\($0):*)" })
         .joined(separator: ",")
 
     func stop() {
@@ -199,29 +223,34 @@ final class ChatSession: ObservableObject, Identifiable {
         Per il browser usa Beam nel profilo Chrome «\(name)»: passa profile: "\(profile)" alla prima \
         beam_open (con la CLI: --profile "\(profile)"), salvo che la persona chieda un altro profilo. \
         La finestra di questa chat è la sessione Beam "\(beamSession)".
-        Prima di salvare, pubblicare, inviare o eliminare qualcosa, fermati e chiedi conferma nella \
-        risposta: la persona risponde con il messaggio successivo.
+        Quando la persona ti chiede di modificare, salvare o aggiornare qualcosa, quella richiesta è già il consenso: \
+        fallo e salva, senza chiedere di nuovo, e poi di' cosa hai fatto. Chiedi prima (nella risposta, la persona \
+        risponde col messaggio dopo) solo per le cose importanti che non ha chiesto in modo esplicito: eliminare, \
+        pubblicare qualcosa di nuovo, mandare email o moduli ad altri, pagare, modifiche in massa, o quando la richiesta \
+        è ambigua. Premere bottoni, aprire menu, provare, leggere: fallo e basta.
         \(pointed)
         \(mode)
-        Per i file di lavoro (es. il contenuto di una pagina da modificare: beam_fetch out) usa solo la cartella ~/.beam/lavoro.
+        Parti dalla cartella \(cwd == ChatSession.workDir ? "Inizio della persona, come quando apre claude dal Terminale" : cwd): \
+        hai i suoi file, la sua memoria e i suoi strumenti. I percorsi tra virgolette nel messaggio sono file o cartelle \
+        che ha trascinato nella chat. Per i file temporanei (es. il contenuto di una pagina da modificare: beam_fetch out) usa ~/.beam/lavoro.
         Per i comandi beam senza uno strumento proprio (html, hover, outline, info…) usa beam_command, non Bash: \
-        BEAM_SESSION e BEAM_PROFILE sono già impostati, non serve export. Un comando fuori dai permessi viene chiesto alla persona \
-        nella chat: aspetta la risposta, e se rifiuta non riprovare.
+        BEAM_SESSION e BEAM_PROFILE sono già impostati, non serve export. Se un'azione rischiosa viene chiesta alla persona \
+        e lei rifiuta, non riprovare.
         """
     }
 
     // MARK: processo
 
     private func launch(_ args: [String], stdin: String) {
-        try? FileManager.default.createDirectory(at: Paths.beamHome.appendingPathComponent("lavoro"), withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: ChatSession.scratchDir, withIntermediateDirectories: true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         /* una shell di login, così `claude` si trova come nel Terminale */
         p.arguments = ["-lc", "exec claude \"$@\"", "claude"] + args
         p.environment = env
-        /* non la cartella Inizio: cercando file lì, macOS chiederebbe a Beam
-           l'accesso a Musica, Foto, Documenti… */
-        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        /* dalla cartella Inizio macOS può chiedere a Beam l'accesso a Foto, Musica,
+           Documenti…: con l'Accesso completo al disco (DiskAccess) non chiede più */
+        p.currentDirectoryURL = URL(fileURLWithPath: FileManager.default.fileExists(atPath: cwd) ? cwd : ChatSession.workDir)
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -526,17 +555,22 @@ enum Attach {
     static var dir: URL { Paths.beamHome.appendingPathComponent("lavoro/allegati") }
     static let exts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp"]
 
-    /* le foto si copiano nella cartella di lavoro: Claude le legge da lì */
+    static func isImage(_ path: String) -> Bool { exts.contains((path as NSString).pathExtension.lowercased()) }
+    static func isFolder(_ path: String) -> Bool {
+        var d: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &d) && d.boolValue
+    }
+    static func quoted(_ path: String) -> String { "\"" + path.replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+
+    /* come in Claude Code: un file o una cartella diventa il suo percorso.
+       Le foto che Claude non sa leggere (heic, tiff, bmp) diventano png */
     static func add(file url: URL) -> String? {
-        guard exts.contains(url.pathExtension.lowercased()) else { return nil }
         let ext = url.pathExtension.lowercased()
         if ext == "heic" || ext == "tif" || ext == "tiff" || ext == "bmp" {
-            guard let img = NSImage(contentsOf: url) else { return nil }
+            guard let img = NSImage(contentsOf: url) else { return url.path }
             return save(img)
         }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let dest = dir.appendingPathComponent(UUID().uuidString.prefix(8).lowercased() + "-" + url.lastPathComponent.replacingOccurrences(of: " ", with: "-"))
-        do { try FileManager.default.copyItem(at: url, to: dest); return dest.path } catch { return nil }
+        return url.standardizedFileURL.path
     }
 
     static func save(_ img: NSImage) -> String? {
@@ -547,7 +581,7 @@ enum Attach {
         do { try png.write(to: dest); return dest.path } catch { return nil }
     }
 
-    /* ⌘V: file immagine copiati dal Finder, o un'immagine (es. uno screenshot) */
+    /* ⌘V: file o cartelle copiati dal Finder, o un'immagine (es. uno screenshot) */
     static func fromPasteboard() -> [String] {
         let pb = NSPasteboard.general
         let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
@@ -577,9 +611,8 @@ enum Attach {
     static func choose() -> [String] {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.image]
-        panel.message = "Foto da dare a Claude come riferimento"
+        panel.canChooseDirectories = true
+        panel.message = "Foto, file o cartelle da dare a Claude"
         guard panel.runModal() == .OK else { return [] }
         return panel.urls.compactMap { add(file: $0) }
     }
@@ -593,8 +626,7 @@ enum Attach {
                     guard let url else { return }
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            if let path = add(file: url) { chat.attachments.append(path) }
-                            else { Store.shared.say("«\(url.lastPathComponent)» non è un'immagine: si allegano solo foto") }
+                            if let path = add(file: url), !chat.attachments.contains(path) { chat.attachments.append(path) }
                         }
                     }
                 }
@@ -617,6 +649,33 @@ struct AttachmentThumb: View {
     var onRemove: (() -> Void)?
     @State private var hover = false
     var body: some View {
+        if Attach.isImage(path) { picture } else { chip }
+    }
+
+    /* un file o una cartella: icona del Finder e nome, come un percorso trascinato nel Terminale */
+    var chip: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: path)).resizable().frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(URL(fileURLWithPath: path).lastPathComponent).font(.callout.weight(.medium)).lineLimit(1)
+                Text((path as NSString).abbreviatingWithTildeInPath).font(.caption2).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+            }
+            .frame(maxWidth: 220, alignment: .leading)
+            if let onRemove {
+                Button(action: onRemove) { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                    .buttonStyle(.plain).opacity(hover ? 1 : 0.5).help("Togli")
+            }
+        }
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(BeamTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(BeamTheme.line))
+        .onTapGesture { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)]) }
+        .help("Mostra nel Finder")
+        .onHover { hover = $0 }
+    }
+
+    var picture: some View {
         ZStack(alignment: .topTrailing) {
             Group {
                 if let img = Attach.thumb(path) {
@@ -735,6 +794,7 @@ struct ChatView: View {
                     withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("bottom", anchor: .bottom) }
                 }
             }
+            DiskAccessBanner()
             Composer(chat: chat, focused: $focused, dropping: dropping)
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { Attach.drop($0, into: chat) }
@@ -1032,7 +1092,7 @@ struct EmptyChat: View {
             VStack(alignment: .leading, spacing: 10) {
                 Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 56, height: 56)
                 Text("Cosa facciamo nel browser?").font(.system(size: 26, weight: .semibold))
-                Text("Claude lavora nel profilo «\(chat.target?.name ?? "—")», con i tuoi accessi, e ti chiede conferma prima di salvare. Per indicargli un elemento, tienilo premuto con ⌥ e cliccalo in Chrome: poi scrivi «questo…».")
+                Text("Claude lavora nel profilo «\(chat.target?.name ?? "—")», con i tuoi accessi, e fa quello che gli chiedi senza farsi confermare ogni passo: chiede solo per le cose importanti che non hai chiesto. Trascina qui file o cartelle per indicarglieli. Per indicargli un elemento, tienilo premuto con ⌥ e cliccalo in Chrome: poi scrivi «questo…».")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: 600, alignment: .leading)
@@ -1092,7 +1152,7 @@ struct Composer: View {
                     .padding(.horizontal, 14).padding(.top, 12)
                 }
             }
-            TextField(chat.attachments.isEmpty ? "Chiedi a Claude…" : "Cosa deve farci Claude?", text: $chat.draft, axis: .vertical)
+            TextField(chat.attachments.isEmpty ? "Chiedi a Claude… (trascina qui file, cartelle o foto)" : "Cosa deve farci Claude?", text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .lineLimit(1...10)
@@ -1106,7 +1166,8 @@ struct Composer: View {
                         .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
                 .buttonStyle(.plain)
-                .help("Allega foto di riferimento (anche trascinandole qui o con ⌘V)")
+                .help("Dai a Claude foto, file o cartelle (anche trascinandoli qui o con ⌘V)")
+                FolderMenu(chat: chat)
                 ProfileMenu(selection: $chat.profile)
                     .disabled(chat.running)
                     .help("Il profilo Chrome in cui lavora questa chat")
@@ -1179,6 +1240,85 @@ struct Composer: View {
         chat.draft = ""
         chat.attachments = []
         chat.send(t, images: imgs)
+    }
+}
+
+/* la cartella da cui parte Claude, come `cd` prima di aprirlo nel Terminale */
+struct FolderMenu: View {
+    @ObservedObject var chat: ChatSession
+    @ObservedObject var chats = Chats.shared
+    var locked: Bool { chat.claudeSession != nil || chat.running }
+    var recent: [String] {
+        var seen = Set<String>([ChatSession.workDir, ChatSession.scratchDir])
+        return chats.list.map(\.cwd).filter { seen.insert($0).inserted && FileManager.default.fileExists(atPath: $0) }.prefix(6).map { $0 }
+    }
+    var body: some View {
+        Menu {
+            Button { chat.cwd = ChatSession.workDir } label: { Label("Inizio (come il Terminale)", systemImage: "house") }
+            if !recent.isEmpty {
+                Divider()
+                ForEach(recent, id: \.self) { p in
+                    Button { chat.cwd = p } label: { Label((p as NSString).abbreviatingWithTildeInPath, systemImage: "folder") }
+                }
+            }
+            Divider()
+            Button("Scegli una cartella…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.message = "La cartella da cui parte Claude: legge il suo CLAUDE.md, come nel Terminale"
+                if panel.runModal() == .OK, let u = panel.url { chat.cwd = u.path }
+            }
+        } label: {
+            Label(chat.cwdName, systemImage: chat.cwd == ChatSession.workDir ? "house" : "folder")
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(Capsule().fill(Color.primary.opacity(0.06)))
+        .disabled(locked)
+        .help(locked ? "Claude lavora da \((chat.cwd as NSString).abbreviatingWithTildeInPath): la cartella si sceglie a inizio chat"
+                     : "Da quale cartella parte Claude (\((chat.cwd as NSString).abbreviatingWithTildeInPath))")
+    }
+}
+
+/* Claude lavora dalla cartella Inizio: senza l'Accesso completo al disco macOS
+   chiede a Beam il permesso cartella per cartella (Foto, Musica, Documenti…) */
+enum DiskAccess {
+    static var full: Bool {
+        let tcc = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db").path
+        guard let h = FileHandle(forReadingAtPath: tcc) else { return false }
+        try? h.close()
+        return true
+    }
+    static func openSettings() {
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
+    }
+}
+
+struct DiskAccessBanner: View {
+    @AppStorage("beam.diskaccess.later") private var later = false
+    @State private var full = DiskAccess.full
+    var body: some View {
+        if !full && !later {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "externaldrive.badge.checkmark").font(.title3).foregroundStyle(BeamTheme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Dai a Beam l'Accesso completo al disco").font(.callout.weight(.semibold))
+                    Text("Claude lavora dalla tua cartella Inizio, come nel Terminale. Senza questo accesso macOS chiede il permesso cartella per cartella (Foto, Musica, Documenti…).")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Button("Apri Impostazioni") { DiskAccess.openSettings() }.controlSize(.small)
+                Button("Non ora") { later = true }.controlSize(.small).buttonStyle(.borderless)
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(BeamTheme.accent.opacity(0.08)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(BeamTheme.accent.opacity(0.25)))
+            .frame(maxWidth: 780)
+            .padding(.horizontal, 36)
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in full = DiskAccess.full }
+        }
     }
 }
 

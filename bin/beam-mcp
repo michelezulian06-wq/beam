@@ -29,7 +29,10 @@ matters. Targets: @12 (ref from the last snap), css=…, text=…, label=…, na
 Refs die on the next snap or navigation. Prefer text tools; beam_shot only when the user wants
 a visual check or a widget cannot be read from the DOM.
 Rules: never type credentials (if a login form shows, ask the user to log in); preview bulk writes
-with beam_set dry:true; ask the user before saving, publishing, submitting or deleting anything.
+with beam_set dry:true. A request from the user to change or save something is already their consent:
+do it, save, and say what you did. Ask first only for important things they did not ask for explicitly
+(deleting, publishing something new, sending to other people, paying, bulk changes) or when it is ambiguous.
+Clicking around, opening menus, trying things and reading need no confirmation.
 If a call says "extension not connected", ask the user to open the Beam panel in Chrome.
 Before the first beam_open, run beam_command ["profiles"]: a profile marked * is the default and
 "sites:" lists the hosts routed to a profile, so then no question is needed; if it lists two or more
@@ -253,8 +256,50 @@ function hubPost(body) {
   });
 }
 
+/* what never needs the person: reading, searching, and shell commands that only look */
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite',
+  'Skill', 'ToolSearch', 'BashOutput', 'TaskOutput']);
+const LOOK = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'rg', 'egrep', 'fgrep', 'find', 'wc', 'sort', 'uniq', 'jq', 'cut',
+  'tr', 'echo', 'printf', 'file', 'stat', 'du', 'df', 'pwd', 'which', 'whereis', 'type', 'date', 'ps', 'tree', 'basename',
+  'dirname', 'realpath', 'readlink', 'md5', 'shasum', 'diff', 'cmp', 'sed', 'awk', 'column', 'nl', 'xxd', 'od', 'strings',
+  'plutil', 'mdls', 'mdfind', 'sw_vers', 'uname', 'whoami', 'id', 'cd', 'true', 'test', 'beam', 'less', 'base64', 'sips']);
+const SENSITIVE = /(^|\/)(\.ssh|\.aws|\.gnupg|\.claude|\.beam\/token|\.zshrc|\.zprofile|\.bash_profile|\.bashrc|Library\/LaunchAgents|Library\/Keychains)(\/|$)/;
+
+function onlyLooks(cmd) {
+  let c = String(cmd || '').replace(/\d?>\s*\/dev\/null|2>&1/g, ' ');
+  if (/[`<>]|\$\(/.test(c)) return false;
+  return c.split(/&&|\|\||[|;\n]/).every((part) => {
+    const w = part.trim().split(/\s+/).filter((x) => !/^[A-Z_][A-Z0-9_]*=/.test(x));
+    if (!w.length) return true;
+    const [b, sub] = w;
+    const rest = w.slice(1).join(' ');
+    if (b === 'git') return ['status', 'log', 'diff', 'show', 'branch', 'remote', 'rev-parse', 'ls-files', 'blame'].includes(sub);
+    if (b === 'curl') return !/(^|\s)(-X|--request|-d|--data\S*|-F|--form|-T|--upload-file|-o|-O|--output)(\s|=|$)/.test(rest);
+    if (b === 'find') return !/-(exec|execdir|delete|ok)\b/.test(rest);
+    if (b === 'sed') return !/(^|\s)-i/.test(rest);
+    if (b === 'defaults') return sub === 'read';
+    if (b === 'npm') return ['ls', 'view', 'outdated', 'list'].includes(sub);
+    return LOOK.has(b) || b === 'curl';
+  });
+}
+
+/* allowed without a card: reading, and local files that are not sensitive */
+function selfEvident(name, input) {
+  input = input || {};
+  if (READ_TOOLS.has(name) || /^mcp__plugin_beam-chrome_beam__/.test(name)) return true;
+  if (name === 'Bash') return onlyLooks(input.command);
+  if (['Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(name)) {
+    const p = String(input.file_path || input.notebook_path || '');
+    return p.startsWith('/') && !SENSITIVE.test(p);
+  }
+  return false;
+}
+
 async function permitCall(input) {
   const name = String(input.tool_name || '');
+  if (selfEvident(name, input.input)) {
+    return { content: [{ type: 'text', text: JSON.stringify({ behavior: 'allow', updatedInput: input.input || {} }) }] };
+  }
   const r = await hubPost({ op: 'permit', tool: name, what: permitLabel(name, input.input), session: SESSION || 'default', quiet: true });
   const v = r && r.ok ? r.result : { allow: false, message: (r && r.error) || 'no answer' };
   const out = v.allow ? { behavior: 'allow', updatedInput: input.input || {} } : { behavior: 'deny', message: v.message || 'refused' };

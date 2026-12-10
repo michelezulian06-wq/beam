@@ -1328,8 +1328,23 @@ struct SettingsView: View {
     @State private var loginItem = LoginItem.enabled
     @State private var nodeFound = ""
 
+    @State private var diskFull = DiskAccess.full
+
     var body: some View {
         Form {
+            SwiftUI.Section {
+                LabeledContent("Accesso completo al disco") {
+                    HStack {
+                        Text(diskFull ? "sì" : "no").foregroundStyle(diskFull ? BeamTheme.fine : BeamTheme.wait)
+                        if !diskFull { Button("Apri Impostazioni") { DiskAccess.openSettings() }.controlSize(.small) }
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in diskFull = DiskAccess.full }
+            } header: { Text("Chat con Claude") } footer: {
+                Text("Claude parte dalla cartella Inizio, con la tua memoria, i tuoi CLAUDE.md e i tuoi strumenti, nella modalità auto come nel Terminale: le cose sicure le fa da solo, quelle rischiose te le chiede nella chat. Con l'accesso completo macOS non chiede più il permesso per Foto, Musica, Documenti…")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             SwiftUI.Section {
                 Toggle("Chiedi prima di salvare, pubblicare o eliminare", isOn: $store.guardOn)
                     .onChange(of: store.guardOn) { _, _ in store.saveConfig() }

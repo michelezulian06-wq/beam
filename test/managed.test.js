@@ -250,18 +250,22 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   };
   poll = setInterval(() => hub('/state', null, { 'x-beam-app': '1' }), 300);
   await hub('/state', null, { 'x-beam-app': '1' });
-  let asked = permitCall({ tool_name: 'Bash', input: { command: 'curl -s https://example.com/' } });
+  let verdict = await permitCall({ tool_name: 'Bash', input: { command: 'ls -la ~/Desktop | head -5 && git log --oneline -3 2>/dev/null' } });
+  ok('reading needs no card: shell commands that only look', verdict.behavior === 'allow', JSON.stringify(verdict));
+  verdict = await permitCall({ tool_name: 'Edit', input: { file_path: '/Users/x/progetto/style.css', old_string: 'a', new_string: 'b' } });
+  ok('… nor editing a local file', verdict.behavior === 'allow', JSON.stringify(verdict));
+  let asked = permitCall({ tool_name: 'Bash', input: { command: 'git push origin main' } });
   const card = await answer(true);
-  let verdict = await asked;
-  ok('a tool Claude may not use becomes a card in the app', card && card.label === 'curl -s https://example.com/' && card.what === 'Bash', JSON.stringify(card));
-  ok('… and "Consenti" lets it run, input unchanged', verdict.behavior === 'allow' && verdict.updatedInput.command === 'curl -s https://example.com/', JSON.stringify(verdict));
-  asked = permitCall({ tool_name: 'WebFetch', input: { url: 'https://example.com/' } });
+  verdict = await asked;
+  ok('a risky command becomes a card in the app', card && card.label === 'git push origin main' && card.what === 'Bash', JSON.stringify(card));
+  ok('… and "Consenti" lets it run, input unchanged', verdict.behavior === 'allow' && verdict.updatedInput.command === 'git push origin main', JSON.stringify(verdict));
+  asked = permitCall({ tool_name: 'Bash', input: { command: 'curl -X POST -d x=1 https://example.com/' } });
   await answer(false);
   verdict = await asked;
   ok('"Rifiuta" denies it, with a reason for Claude', verdict.behavior === 'deny' && /refused/.test(verdict.message), JSON.stringify(verdict));
   clearInterval(poll);
   await new Promise((res) => setTimeout(res, 11000));
-  verdict = await permitCall({ tool_name: 'Bash', input: { command: 'ls' } });
+  verdict = await permitCall({ tool_name: 'Edit', input: { file_path: '/Users/x/.zshrc', old_string: 'a', new_string: 'b' } });
   ok('with the app closed it is denied at once', verdict.behavior === 'deny' && /not open/.test(verdict.message), JSON.stringify(verdict));
 
   r = await beam(['end']);

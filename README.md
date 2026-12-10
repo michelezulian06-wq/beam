@@ -264,10 +264,16 @@ bash app/build.sh        # → /Applications/Beam.app
   in, and the browser steps fold into one line ("4 passi nel browser") that
   opens on a click. Reference photos go with a message: the paperclip, drag them onto the
   chat, or ⌘V (a screenshot too); they are copied to `~/.beam/lavoro/allegati`
-  and Claude looks at them before answering. A tool Claude may not use on its
-  own (a `curl`, a file outside its folder) becomes an Allow / Refuse card in
-  the chat (`--permission-prompt-tool` → `beam_permit` → the hub); with the app
-  closed it is refused. A notification and the Dock badge say when a chat has
+  and Claude looks at them before answering; files and folders dropped in
+  become their paths, as in Claude Code. Claude starts from the home folder
+  (or the folder picked for the chat), so it has the same memory, CLAUDE.md,
+  skills and MCP servers as in the Terminal, in auto mode: reading, searching,
+  read-only shell commands and local edits run on their own; what is still
+  risky (a `git push`, a POST, `~/.zshrc`) becomes an Allow / Refuse card in the
+  chat (`--permission-prompt-tool` → `beam_permit` → the hub); with the app
+  closed it is refused. Give Beam Full Disk Access once, or macOS asks folder
+  by folder (Photos, Music, Documents…). A change the person asks for is
+  already consented: Claude saves it without asking again. A notification and the Dock badge say when a chat has
   answered. Esc stops the answer, ⌘1…⌘9 switch chats, right click renames.
   Chats survive a restart (`~/.beam/chats.json`). The sidebar
   shows which chat is working, waiting for you, or has answered. Also from

@@ -275,7 +275,7 @@ around the element) and pass the point with `--at`.
 - TinyMCE wysiwyg fields are handled (plain text → `<p>` paragraphs).
 - Repeater rows are added with a click: `{"op":"click","target":"css=[data-name=stops] a[data-event=add-row]"}`.
 - Images and files can **not** be set from here: they go through the media library.
-- Do not click "Update"/"Publish" on your own initiative: ask first — saving is visible to the outside world.
+- "Update"/"Publish": when the user asked for the change, that request is the consent — save and say so. Ask first only when saving was not asked for, or the change is big, new or ambiguous.
 
 ### Beaver Builder / VamTam
 
@@ -437,7 +437,7 @@ password in the chat and never type one.
 **Approvals**: with the guard on in the Beam app, a click on a target that
 reads like Salva / Aggiorna / Pubblica / Invia / Elimina / Paga waits until
 the person approves it there. If the answer is "refused", do not retry: ask.
-It is a safety net, not a replacement: still ask before saving.
+It is a safety net for what the person did not ask for: a change they asked for is already consented, save it.
 
 ## The tab guard
 
