@@ -20,7 +20,7 @@ const ok = (name, cond, extra) => {
 };
 
 const server = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'server.js')], {
-  env: Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME }),
+  env: Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME, BEAM_CHROME_DATA: HOME }),
   stdio: 'ignore'
 });
 
@@ -193,7 +193,7 @@ function beExtension(socket) {
   const PORT3 = PORT + 2;
   const HOME3 = fs.mkdtempSync(path.join(os.tmpdir(), 'beam-test-'));
   const hub3 = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'server.js')], {
-    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT3), BEAM_HOME: HOME3, BEAM_PING_MS: '30000' }),
+    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT3), BEAM_HOME: HOME3, BEAM_CHROME_DATA: HOME3, BEAM_PING_MS: '30000' }),
     stdio: 'ignore'
   });
   await sleep(600);
@@ -288,7 +288,7 @@ function beExtension(socket) {
   const PORT2 = PORT + 1;
   const HOME2 = fs.mkdtempSync(path.join(os.tmpdir(), 'beam-test-'));
   const hub2 = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'server.js')], {
-    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT2), BEAM_HOME: HOME2, BEAM_PING_MS: '150' }),
+    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT2), BEAM_HOME: HOME2, BEAM_CHROME_DATA: HOME2, BEAM_PING_MS: '150' }),
     stdio: 'ignore'
   });
   await sleep(600);
@@ -326,7 +326,7 @@ function beExtension(socket) {
 
   /* the real CLI against the real hub: the one path the unit tests cannot see */
   const cli = spawn(process.execPath, [path.join(__dirname, '..', 'bin', 'beam'), 'server'], {
-    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME })
+    env: Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME, BEAM_CHROME_DATA: HOME })
   });
   let out = '';
   cli.stdout.on('data', (c) => { out += c; });

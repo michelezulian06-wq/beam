@@ -277,6 +277,53 @@ Incognito`, ask the person to turn on **Allow in Incognito** for Beam in
 `chrome://extensions`: do not fall back to a normal window. All Incognito
 windows share one cookie jar.
 
+## Profiles, managed browsers, logins
+
+`beam profiles` lists three kinds:
+
+- **connected** — the person's own Chrome profiles with Beam in them.
+- **managed** — Chrome instances Beam starts itself, each with its own
+  cookies under `~/.beam/managed/<name>`, driven over DevTools with no
+  extension. Clicks and keys there are **real input events** (`isTrusted`),
+  so they work on Google (Search Console, Ads), on bot-wary sites and on
+  anything that ignores synthetic events. They run headless: a screenshot
+  works with nobody looking. Same commands, same `@n` refs:
+  `beam open <url> --profile seo`, then plain `beam snap`, `beam set`…
+  (the session follows the profile).
+- **not connected** — Chrome profiles of this Mac nobody has opened.
+  `--profile <name>` opens Chrome on it by itself and waits for its Beam to
+  connect: do not ask the person to open it.
+
+A managed profile needs a login once, done **by the person**:
+`beam managed login <name> <url>` opens a normal window; they sign in and
+press **Done** in the Beam app (or `beam managed stop <name>`). If a command
+says the profile is open for login, wait for them. Do not create managed
+profiles unless asked; `beam managed new <name>` makes one.
+
+`beam press <Key> [<target>] --text "…"` in a managed profile clicks the
+target, types the text for real, then presses the key. Never use Backspace
+to fix a value: clear the field with `beam fill <target> ""` first.
+
+**Dialogs** (managed): an `alert` is accepted by itself. A `confirm` or
+`prompt` stops the page and the command says so: answer with
+`beam dialog accept` or `beam dialog dismiss` (`--text` for a prompt) — it is
+a decision like a save, so ask the person when it confirms a destructive action.
+`beam downloads` shows the last download (saved in ~/Downloads).
+
+**Logins**: on a sign-in page, `beam login` fills username and password from
+the macOS Keychain (the person adds them in the Beam app → Credenziali). It
+works only for the host of the open page, and the password never reaches you.
+`--account <user>` picks one when there are several; `--submit` presses Enter.
+Two-step logins (Google): `beam login` on the email step, click Next, then
+`beam login` again on the password step. If it says there are no
+credentials, tell the person to add them in the app — never ask for a
+password in the chat and never type one.
+
+**Approvals**: with the guard on in the Beam app, a click on a target that
+reads like Salva / Aggiorna / Pubblica / Invia / Elimina / Paga waits until
+the person approves it there. If the answer is "refused", do not retry: ask.
+It is a safety net, not a replacement: still ask before saving.
+
 ## The tab guard
 
 Beam stays bound to the tab named by `use`/`open`/`nav` for this session.

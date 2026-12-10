@@ -26,15 +26,240 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { execFile } = require('child_process');
+const { chromeProfiles, resolveProfile, openProfile } = require('./chrome');
+const { Managed } = require('./managed');
+
 const VERSION = require(path.join(__dirname, '..', 'package.json')).version;
 const PORT = Number(process.env.BEAM_PORT || 8777);
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const EXT_ID = process.env.BEAM_EXTENSION_ID || '';
+const HOME = process.env.BEAM_HOME || path.join(os.homedir(), '.beam');
 
 const conns = new Map();    // profile key -> {key, sock, info, alive, since}
 const pending = new Map();  // id -> {resolve, timer, conn}
-const bound = new Map();    // session name -> profile key it was opened in
+const bound = new Map();    // session name -> profile key it was opened in ('managed:<name>' for those)
 let seq = 0;
+
+const managed = new Managed(HOME);
+
+/* ---------------------------------------------------------------- config */
+
+/* ~/.beam/config.json, written by the Beam app (or by hand). Read again when
+   it changes, so a toggle in the app applies to the next command.
+   { "guard": false, "approvalTimeout": 180, "autoLaunch": true,
+     "profileMap": { "michele": "Profile 1" } } */
+let cfgCache = { mtime: 0, data: {} };
+function config() {
+  const file = path.join(HOME, 'config.json');
+  try {
+    const st = fs.statSync(file);
+    if (st.mtimeMs !== cfgCache.mtime) cfgCache = { mtime: st.mtimeMs, data: JSON.parse(fs.readFileSync(file, 'utf8')) || {} };
+  } catch (e) { cfgCache = { mtime: 0, data: {} }; }
+  return cfgCache.data;
+}
+
+/* ------------------------------------------------------------ activity log */
+
+/* What the dashboard shows: every command, its target and how it ended.
+   Never the values typed into a page (fill, set and login log no value). */
+const events = [];
+let evSeq = 0;
+
+function summary(cmd) {
+  switch (cmd.op) {
+    case 'open': case 'nav': return String(cmd.url || '');
+    case 'drag': return cmd.target + ' → ' + cmd.to;
+    case 'set': return Object.keys(cmd.map || {}).length + ' fields' + (cmd.dry ? ' (dry)' : '');
+    case 'do': return (cmd.steps || []).length + ' steps: ' + (cmd.steps || []).map((s) => s.op).join(', ');
+    case 'press': return String(cmd.key || '') + (cmd.text ? ' + text' : '');
+    case 'managed': return [cmd.action, cmd.name].filter(Boolean).join(' ');
+    default: return String(cmd.target || cmd.sel || cmd.url || cmd.tab || '');
+  }
+}
+
+function logStart(cmd) {
+  const ev = {
+    n: ++evSeq, t: Date.now(), session: cmd.session || 'default', profile: cmd.profile || '',
+    op: cmd.op, what: summary(cmd).slice(0, 300), status: 'running'
+  };
+  events.push(ev);
+  if (events.length > 500) events.splice(0, events.length - 500);
+  return ev;
+}
+
+function logEnd(ev, out) {
+  ev.ms = Date.now() - ev.t;
+  ev.status = out && out.ok ? 'ok' : 'error';
+  if (out && !out.ok) ev.error = String(out.error || '').slice(0, 300);
+  const r = out && out.result;
+  if (r && typeof r === 'object' && !Array.isArray(r)) {
+    if (r.url && /^(open|nav|reload|back|forward|info)$/.test(ev.op)) ev.url = String(r.url).slice(0, 300);
+    if (r.title) ev.title = String(r.title).slice(0, 120);
+    if (r.login) ev.what = r.login + ' · ' + (r.account || '');
+    if (r.dialog) ev.note = r.dialog.type + ': ' + String(r.dialog.message || '').slice(0, 120);
+  }
+}
+
+/* ------------------------------------------------------------- approvals */
+
+/* With the guard on, a click whose target reads like a save, a publish, a
+   delete or a payment waits until the person approves it in the Beam app.
+   Best effort: the label comes from the last snap of that session, or from
+   the target itself (text=Salva). A press of Enter is not held. */
+const COMMIT_RE = /\b(salva\w*|save\w*|pubblica\w*|publish\w*|update|aggiorna\w*|invia\w*|submit\w*|send|elimina\w*|delete\w*|remove|rimuovi\w*|cestin\w*|trash|conferma\w*|confirm\w*|place order|ordina|paga\w*|pay|acquista|buy|checkout|richiedi indicizzazione|request indexing)\b/i;
+const approvals = new Map();
+let apSeq = 0;
+let appSeen = 0;            // last time the Beam app asked for /state
+
+const refCache = new Map(); // profile key | session -> Map(ref -> description)
+
+function cacheKey(r, cmd) {
+  return (r.conn ? r.conn.key : 'managed:' + r.managed) + '|' + (cmd.session || 'default');
+}
+
+function cacheRefs(r, cmd, out) {
+  if (!out || !out.ok || !out.result || typeof out.result !== 'object') return;
+  const res = out.result;
+  const key = cacheKey(r, cmd);
+  const pre = cmd.frame != null && cmd.frame !== 'all' && cmd.frame !== true && Number(cmd.frame) ? Number(cmd.frame) + ':' : '';
+  if (typeof res.outline === 'string' && (cmd.op === 'snap' || cmd.op === 'shot')) {
+    const m = new Map();
+    for (const line of res.outline.split('\n')) {
+      const g = /^@((?:\d+:)?\d+) (.*)$/.exec(line);
+      if (g) m.set(g[1].includes(':') ? g[1] : pre + g[1], g[2]);
+    }
+    refCache.set(key, m);
+  } else if (cmd.op === 'fields' && Array.isArray(res.fields)) {
+    const m = refCache.get(key) || new Map();
+    for (const f of res.fields) {
+      const id = String(f.ref || '').replace(/^@/, '');
+      m.set(id.includes(':') ? id : pre + id, f.type + ' "' + (f.label || '') + '"');
+    }
+    refCache.set(key, m);
+  }
+}
+
+async function targetLabel(r, cmd, target, frame) {
+  const t = String(target || '');
+  const ref = /^@(?:(\d+):)?(\d+)$/.exec(t);
+  if (ref) {
+    const f = ref[1] || (frame != null && Number(frame) ? String(Number(frame)) : '');
+    const m = refCache.get(cacheKey(r, cmd));
+    return (m && m.get(f ? f + ':' + ref[2] : ref[2])) || null;
+  }
+  const named = /^(text|label|title|name)=([\s\S]+)$/.exec(t);
+  if (named) return named[2];
+  const css = /^css=([\s\S]+)$/.exec(t);
+  if (css) {
+    const h = await sendTo(r, { op: 'html', sel: css[1], max: 400, session: cmd.session, frame }, 8000);
+    return h.ok && h.result ? String(h.result.html || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').slice(0, 200) : null;
+  }
+  if (/^xy=/.test(t)) return null;
+  return t;
+}
+
+async function guard(r, cmd, ev) {
+  const cfg = config();
+  if (!cfg.guard) return null;
+  const steps = cmd.op === 'do' ? (cmd.steps || []) : [cmd];
+  let hit = null;
+  for (const st of steps) {
+    if (st.op !== 'click') continue;
+    const lab = await targetLabel(r, cmd, st.target, st.frame != null ? st.frame : cmd.frame);
+    if (lab && COMMIT_RE.test(lab)) { hit = lab.slice(0, 160); break; }
+  }
+  if (!hit) return null;
+  if (Date.now() - appSeen > 10000) {
+    return { ok: false, error: 'this click looks like a save or a publish ("' + hit + '") and the approval guard is on, ' +
+      'but the Beam app is not running: open it to approve, or turn the guard off' };
+  }
+  const wait = Number(cfg.approvalTimeout || 180);
+  const a = { id: ++apSeq, t: Date.now(), session: cmd.session || 'default', profile: r.conn ? label(r.conn) : r.managed,
+    op: cmd.op, label: hit, what: ev ? ev.what : '' };
+  if (ev) ev.status = 'waiting';
+  const verdict = await new Promise((resolve) => {
+    a.resolve = resolve;
+    a.timer = setTimeout(() => resolve(null), wait * 1000);
+    approvals.set(a.id, a);
+  });
+  approvals.delete(a.id);
+  clearTimeout(a.timer);
+  if (ev) ev.status = 'running';
+  if (verdict === true) return null;
+  return { ok: false, error: verdict === false
+    ? 'the person refused this action in the Beam app ("' + hit + '"): do not retry it, ask them what to do'
+    : 'not approved within ' + wait + ' s in the Beam app ("' + hit + '")' };
+}
+
+/* ---------------------------------------------------------------- login */
+
+/* Credentials live in the macOS Keychain, as generic passwords whose service
+   is "beam:<host>" (the Beam app adds them). Only the host of the page that
+   is open can be asked for: a page cannot make Beam type another site's
+   password. The password goes from the Keychain to the page and nowhere else. */
+function security(args) {
+  return new Promise((resolve) => {
+    execFile('/usr/bin/security', args, { timeout: 10000 }, (err, stdout) => resolve(err ? null : String(stdout)));
+  });
+}
+
+async function keychain(host, account) {
+  const parts = host.split('.');
+  const hosts = [];
+  for (let i = 0; i <= parts.length - 2; i++) hosts.push(parts.slice(i).join('.'));
+  for (const h of hosts) {
+    const svc = 'beam:' + h;
+    const attrs = await security(['find-generic-password', '-s', svc].concat(account ? ['-a', account] : []));
+    if (attrs == null) continue;
+    const m = /"acct"<blob>="([^"]*)"/.exec(attrs);
+    const acct = m ? m[1] : account;
+    const pw = await security(['find-generic-password', '-s', svc, '-a', acct, '-w']);
+    if (pw != null) return { host: h, account: acct, password: pw.replace(/\n$/, '') };
+  }
+  return null;
+}
+
+async function login(r, cmd, ms) {
+  const base = { session: cmd.session, frame: cmd.frame };
+  const info = await sendTo(r, Object.assign({ op: 'info' }, base), ms);
+  if (!info.ok) return info;
+  let host;
+  try { host = new URL(info.result.url).hostname; } catch (e) { return { ok: false, error: 'no page open to log into' }; }
+  const cred = await keychain(host, cmd.account);
+  if (!cred) {
+    return { ok: false, error: 'no credentials for ' + host + (cmd.account ? ' (' + cmd.account + ')' : '') +
+      ' in the Keychain: add them in the Beam app (Credenziali). Do not ask the person to type the password in the chat.' };
+  }
+  const f = await sendTo(r, Object.assign({ op: 'fields' }, base), ms);
+  if (!f.ok) return f;
+  const vis = (f.result.fields || []).filter((x) => !x.hidden);
+  const pwi = vis.findIndex((x) => x.secret || x.type === 'input:password');
+  const pw = pwi >= 0 ? vis[pwi] : null;
+  const texts = vis.map((x, i) => [x, i]).filter(([x, i]) => /^input:(text|email|tel)$/.test(x.type) && (pwi < 0 || i < pwi));
+  const userRe = /user|email|e-mail|mail|login|utente|account|identifier|username/i;
+  const named = texts.find(([x]) => userRe.test([x.name, x.label, x.id].join(' ')));
+  const user = named ? named[0] : pw && texts.length ? texts[texts.length - 1][0] : null;
+  if (!pw && !user) return { ok: false, error: 'no login form on ' + host + ': open the sign-in page first' };
+  const map = {};
+  if (user) map['css=' + user.selector] = cred.account;
+  if (pw) map['css=' + pw.selector] = cred.password;
+  const set = await sendTo(r, Object.assign({ op: 'set', map }, base), ms);
+  if (!set.ok) return { ok: false, error: 'could not fill the login form' };
+  if (set.result && set.result.errors && set.result.errors.length) {
+    return { ok: false, error: 'could not fill the login form: ' + set.result.errors.length + ' field(s) refused' };
+  }
+  let submitted = false;
+  if (cmd.submit) {
+    const p = await sendTo(r, Object.assign({ op: 'press', key: 'Enter', target: 'css=' + (pw || user).selector }, base), ms);
+    submitted = !!p.ok;
+  }
+  return { ok: true, result: {
+    login: cred.host, account: cred.account,
+    filled: [user ? 'username' : null, pw ? 'password' : null].filter(Boolean), submitted,
+    next: pw ? undefined : 'only the username step is on this page: go on to the password step, then `beam login` again'
+  } };
+}
 
 /* ----------------------------------------------------------------- token */
 
@@ -245,19 +470,49 @@ function find(want) {
     '. Open Chrome on that profile, enable Beam there, and give the profile that name in the Beam panel' };
 }
 
-/* explicit profile, else the session's, else the first one connected */
-function route(cmd) {
+/* explicit profile, else the session's, else the first one connected.
+   A profile that is not connected yet may be a managed one (driven over
+   DevTools), or one of the person's own Chrome profiles: then Chrome is
+   opened on it and the command waits for its copy of Beam to connect. */
+async function route(cmd) {
   const session = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
   if (cmd.profile != null && cmd.profile !== '' && cmd.profile !== true) {
-    const r = find(cmd.profile);
-    if (r.conn) bound.set(session, r.conn.key);
-    return r;
+    const want = String(cmd.profile);
+    const r = find(want);
+    if (r.conn) { bound.set(session, r.conn.key); return r; }
+    if (managed.has(want)) {
+      const name = want.replace(/^managed:/, '');
+      bound.set(session, 'managed:' + name);
+      return { managed: name };
+    }
+    const cfg = config();
+    const cp = cfg.autoLaunch === false ? null : resolveProfile(want, cfg);
+    if (!cp) return r;
+    const before = new Set(live().map((c) => c.key));
+    try { openProfile(cp.dir); } catch (e) { return { error: String(e.message || e) }; }
+    for (let i = 0; i < 80; i++) {
+      await new Promise((res) => setTimeout(res, 250));
+      const again = find(want);
+      if (again.conn) { bound.set(session, again.conn.key); return again; }
+      const fresh = live().filter((c) => !before.has(c.key));
+      /* the Beam panel of that profile has another name, or none: the copy
+         that connected right after the launch is the one */
+      if (fresh.length === 1) { bound.set(session, fresh[0].key); return { conn: fresh[0] }; }
+    }
+    return { error: 'Chrome opened the profile "' + cp.name + '" (' + cp.dir + '), but Beam did not connect from it: ' +
+      'enable the extension in that profile, then retry' };
   }
   const all = live();
   if (bound.has(session) && cmd.op !== 'sessions') {
-    const c = conns.get(bound.get(session));
+    const key = bound.get(session);
+    if (key.startsWith('managed:')) {
+      const name = key.slice(8);
+      if (managed.has(name)) return { managed: name };
+      return { error: 'session ' + session + ' was in the managed profile ' + name + ', which no longer exists: `beam end`' };
+    }
+    const c = conns.get(key);
     if (c && all.includes(c)) return { conn: c };
-    return { error: 'session ' + session + ' was opened in the Chrome profile ' + bound.get(session) +
+    return { error: 'session ' + session + ' was opened in the Chrome profile ' + key +
       ', which is no longer connected: reopen that profile, or `beam end` the session' };
   }
   if (!all.length) return { error: NOT_CONNECTED };
@@ -285,6 +540,13 @@ function send(conn, cmd, timeoutMs) {
   });
 }
 
+/* the extension of a profile, or a managed browser: same command, same answer */
+async function sendTo(r, cmd, timeoutMs) {
+  if (r.conn) return send(r.conn, cmd, timeoutMs);
+  try { return { ok: true, result: await managed.dispatch(r.managed, cmd) }; }
+  catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+}
+
 function profiles() {
   const all = live();
   return all.map((c, i) => ({
@@ -294,10 +556,24 @@ function profiles() {
   }));
 }
 
+/* connected profiles, then managed ones, then the person's Chrome profiles
+   no copy of Beam has connected from (`--profile <name>` opens them) */
+function allProfiles() {
+  const rows = profiles();
+  const cfg = config();
+  for (const cp of chromeProfiles()) {
+    const mine = rows.find((p) => !p.managed && !p.chrome && resolveProfile(p.profile, cfg) &&
+      resolveProfile(p.profile, cfg).dir === cp.dir);
+    if (mine) { mine.chrome = cp.dir; continue; }
+    rows.push({ profile: cp.name, id: cp.dir, chrome: cp.dir, connected: false, sessions: [] });
+  }
+  for (const m of managed.list()) rows.push(m);
+  return rows;
+}
+
 /* `beam sessions` with no profile named lists every profile's */
 async function sessionsEverywhere(cmd, timeoutMs) {
   const all = live();
-  if (!all.length) return { ok: false, error: NOT_CONNECTED };
   const out = [];
   const errors = [];
   for (const c of all) {
@@ -305,18 +581,74 @@ async function sessionsEverywhere(cmd, timeoutMs) {
     if (r.ok && Array.isArray(r.result)) for (const s of r.result) out.push(Object.assign({ profile: label(c) }, s));
     else if (!r.ok) errors.push(label(c) + ': ' + r.error);
   }
+  for (const name of managed.live.keys()) {
+    try {
+      for (const s of await managed.dispatch(name, cmd)) out.push(Object.assign({ profile: name, managed: true }, s));
+    } catch (e) { errors.push(name + ': ' + e.message); }
+  }
   if (!out.length && errors.length) return { ok: false, error: errors.join('; ') };
+  if (!out.length && !all.length && !managed.live.size) return { ok: false, error: NOT_CONNECTED };
   return { ok: true, result: out };
 }
 
+/* commands the hub answers by itself */
+async function hubOp(cmd) {
+  try {
+    if (cmd.op === 'profiles') return { ok: true, result: allProfiles() };
+    if (cmd.op === 'chrome') {
+      if (!cmd.name) return { ok: true, result: chromeProfiles() };
+      const cp = resolveProfile(cmd.name, config());
+      if (!cp) return { ok: false, error: 'no Chrome profile named ' + cmd.name + ' (`beam chrome` lists them)' };
+      openProfile(cp.dir, cmd.url);
+      return { ok: true, result: { opened: cp.name, dir: cp.dir } };
+    }
+    if (cmd.op === 'managed') {
+      const a = cmd.action || 'list';
+      if (a === 'list') return { ok: true, result: managed.list() };
+      if (!cmd.name) return { ok: false, error: 'beam managed ' + a + ' <name>' };
+      if (a === 'new') return { ok: true, result: managed.create(cmd.name, cmd.note) };
+      if (a === 'login') return { ok: true, result: await managed.login(cmd.name, cmd.url) };
+      if (a === 'stop') { managed.need(cmd.name); return { ok: true, result: await managed.stop(cmd.name) }; }
+      if (a === 'show' || a === 'hide') {
+        managed.need(cmd.name);
+        managed.saveSettings(cmd.name, { visible: a === 'show' });
+        await managed.stopBrowser(cmd.name);
+        return { ok: true, result: { profile: cmd.name, visible: a === 'show', note: 'applies from the next command' } };
+      }
+      if (a === 'rm') {
+        if (!cmd.force) return { ok: false, error: 'this deletes the profile and its logins: repeat with --force' };
+        for (const [s, k] of bound) if (k === 'managed:' + cmd.name) bound.delete(s);
+        return { ok: true, result: await managed.remove(cmd.name) };
+      }
+      return { ok: false, error: 'beam managed list | new | login | stop | show | hide | rm' };
+    }
+  } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  return null;
+}
+
 async function dispatch(cmd) {
+  const quiet = !!cmd.quiet;
+  delete cmd.quiet;
+  const ev = quiet ? null : logStart(cmd);
+  const out = await dispatchInner(cmd, ev);
+  if (ev) logEnd(ev, out);
+  return out;
+}
+
+async function dispatchInner(cmd, ev) {
   const timeoutMs = cmd.timeout || 30000;
-  if (cmd.op === 'profiles') return { ok: true, result: profiles() };
+  const own = await hubOp(cmd);
+  if (own) return own;
   const explicit = cmd.profile != null && cmd.profile !== '' && cmd.profile !== true;
-  if (cmd.op === 'sessions' && !explicit && live().length > 1) return sessionsEverywhere(cmd, timeoutMs);
-  const r = route(cmd);
-  if (!r.conn) return { ok: false, error: r.error };
-  const out = await send(r.conn, cmd, timeoutMs);
+  if (cmd.op === 'sessions' && !explicit && live().length + managed.live.size > 1) return sessionsEverywhere(cmd, timeoutMs);
+  const r = await route(cmd);
+  if (!r.conn && !r.managed) return { ok: false, error: r.error };
+  if (ev) ev.profile = r.conn ? label(r.conn) : r.managed;
+  if (cmd.op === 'login') return login(r, cmd, timeoutMs);
+  const held = await guard(r, cmd, ev);
+  if (held) return held;
+  const out = await sendTo(r, cmd, timeoutMs);
+  cacheRefs(r, cmd, out);
   if (cmd.op === 'end') bound.delete(cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default');
   return out;
 }
@@ -337,13 +669,32 @@ const server = http.createServer((req, res) => {
     return json(res, 200, { ok: true, version: VERSION, connected: all.length > 0, browser: all.length ? all[0].info : null,
       profiles: profiles(), pid: process.pid, port: PORT });
   }
-  if (req.method !== 'POST' || req.url !== '/cmd') return json(res, 404, { ok: false, error: 'not found' });
+  /* the Beam app's dashboard: one poll gets everything */
+  if (req.url === '/state' || req.url.startsWith('/state?')) {
+    if (req.headers['x-beam-app']) appSeen = Date.now();
+    const all = live();
+    return json(res, 200, {
+      ok: true, version: VERSION, pid: process.pid, port: PORT, connected: all.length > 0,
+      profiles: allProfiles(),
+      approvals: [...approvals.values()].map((a) => ({ id: a.id, t: a.t, session: a.session, profile: a.profile, op: a.op, label: a.label, what: a.what })),
+      events: events.slice(-300),
+      config: config()
+    });
+  }
+  const route = req.url === '/approve' ? 'approve' : req.url === '/cmd' ? 'cmd' : null;
+  if (req.method !== 'POST' || !route) return json(res, 404, { ok: false, error: 'not found' });
 
   let body = '';
   req.on('data', (c) => { body += c; if (body.length > 20e6) req.destroy(); });
   req.on('end', async () => {
     let cmd;
     try { cmd = JSON.parse(body); } catch (e) { return json(res, 400, { ok: false, error: 'invalid json' }); }
+    if (route === 'approve') {
+      const a = approvals.get(Number(cmd.id));
+      if (!a) return json(res, 404, { ok: false, error: 'no such approval (it may have timed out)' });
+      a.resolve(cmd.allow === true);
+      return json(res, 200, { ok: true });
+    }
     json(res, 200, await dispatch(cmd));
   });
 });

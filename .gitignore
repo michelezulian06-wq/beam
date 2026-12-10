@@ -7,3 +7,4 @@ package-lock.json
 dist/
 plan-to-go-live.md
 launch-posts.md
+app/build/

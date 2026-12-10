@@ -12,7 +12,7 @@ const { spawn } = require('child_process');
 
 const PORT = 9000 + ((process.pid + 400) % 900);
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'beam-mcp-test-'));
-const ENV = Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME });
+const ENV = Object.assign({}, process.env, { BEAM_PORT: String(PORT), BEAM_HOME: HOME, BEAM_CHROME_DATA: HOME });
 delete ENV.BEAM_SESSION;
 delete ENV.CLAUDE_CODE_SESSION_ID;
 delete ENV.CURSOR_CONVERSATION_ID;

@@ -235,6 +235,36 @@ on your machine: that needs the desktop app.
 `beam help` has the full list; `skills/beam/SKILL.md` is the reference an agent
 reads, and `skills/web-publish/` covers content work inside a CMS.
 
+## Mac app (hub, dashboard, managed profiles)
+
+`app/` is a macOS app (SwiftUI, menu bar + window) that runs the hub and
+watches it. Build and install it with the Command Line Tools, no Xcode:
+
+```bash
+bash app/build.sh        # → /Applications/Beam.app
+```
+
+- **Hub**: the app carries its own copy of Beam and keeps the hub running
+  (it stays up when the app quits, as when the CLI starts it).
+- **Profiles**: your Chrome profiles (connected or not: `--profile <name>`
+  opens Chrome on one by itself), and **managed profiles** — Chrome instances
+  Beam starts with their own user-data-dir and drives over DevTools, headless,
+  with real clicks and keys, dialogs and downloads, no extension. Log in to
+  one once with **Login…**, then **Done**.
+- **Sessions** of every agent, with Show / Close; the **activity log** of
+  every command (targets and urls, never typed values).
+- **Approvals**: with "Ask before saving" on, a click on Save / Update /
+  Publish / Send / Delete / Pay waits for you, in the window, the menu bar or
+  the notification.
+- **Credentials** in the macOS Keychain for `beam login`: the password goes
+  from the Keychain to the page, never to the agent, and only to the site it
+  was saved for.
+
+Settings live in `~/.beam/config.json` (the hub reads it too):
+`guard`, `approvalTimeout`, `autoLaunch`, `profileMap`
+(`{"michele": "Profile 1"}` when a Beam panel name differs from the Chrome
+profile's), `nodePath`. Managed profiles need Node 22+.
+
 ## How it is built
 
 | piece | file | job |
@@ -243,6 +273,9 @@ reads, and `skills/web-publish/` covers content work inside a CMS.
 | converter | `bin/beam-mdconv` | Markdown → Gutenberg blocks / HTML / text |
 | MCP server | `bin/beam-mcp` | stdio MCP, a thin adapter that runs `bin/beam` |
 | hub | `server/server.js` | HTTP for the CLI, WebSocket for Chrome. 127.0.0.1 only, executes nothing |
+| managed profiles | `server/managed.js` | starts Chrome on its own profile and drives it over DevTools with the same agent |
+| Chrome profiles | `server/chrome.js` | reads Chrome's Local State, opens a profile |
+| Mac app | `app/main.swift` · `app/build.sh` | dashboard, approvals, Keychain credentials |
 | service worker | `extension/background.js` | holds the socket, manages tabs, injects the agent |
 | agent | `extension/agent.js` | lives in the isolated world: reads the structure, acts on the DOM |
 | page shim | `extension/shim.js` | MAIN world: TinyMCE / jQuery / Select2, reached from the agent via the DOM |
@@ -268,6 +301,10 @@ never explored twice. `examples/adapters/` has a commented one.
 - **Processes**: the `beam` CLI (Node) and the hub (`server/server.js`), which
   the CLI starts detached on the first command and leaves running. `beam server
   --stop` stops it.
+  With managed profiles the hub also starts Chrome (headless) on
+  `~/.beam/managed/<name>`, closed after 10 minutes without commands;
+  `--profile <name>` on a Chrome profile that is not open runs `open` on
+  Chrome; `beam login` reads the Keychain with `/usr/bin/security`.
 - **Network**: the hub listens on `127.0.0.1:8777` (`BEAM_PORT` changes it) and
   talks only to the CLI and the extension. The one outbound fetch is `upload`,
   which downloads the URL you give it to put the file into a page. No telemetry.
