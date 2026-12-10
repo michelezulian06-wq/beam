@@ -1,7 +1,7 @@
 {
   "name": "beam-chrome",
   "displayName": "Beam",
-  "version": "1.14.0",
+  "version": "1.14.1",
   "description": "Drive your logged-in Chrome as text: read a page's structure, fill forms, click, navigate. No screenshots, one round trip per operation.",
   "author": {
     "name": "darksns",

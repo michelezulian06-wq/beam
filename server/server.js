@@ -356,6 +356,30 @@ async function guard(r, cmd, ev) {
     : 'not approved within ' + wait + ' s in the Beam app ("' + hit + '")' };
 }
 
+/* -------------------------------------------------------------- permit */
+
+/* Claude Code in the app (claude -p) cannot show its own permission prompt:
+   it asks through the beam_permit MCP tool, which lands here and waits for
+   the person in the app, like a save approval. */
+async function permit(cmd) {
+  if (paused) return { allow: false, message: 'Beam is paused by the person: nothing runs until they resume' };
+  if (Date.now() - appSeen > 10000) return { allow: false, message: 'the Beam app is not open, so the person cannot be asked' };
+  const wait = Number(config().approvalTimeout || 180);
+  const a = { id: ++apSeq, t: Date.now(), kind: 'tool', session: cmd.session || 'default', profile: undefined,
+    op: 'permit', label: String(cmd.what || cmd.tool || '').slice(0, 600), what: String(cmd.tool || '') };
+  const verdict = await new Promise((resolve) => {
+    a.resolve = resolve;
+    a.timer = setTimeout(() => resolve(null), wait * 1000);
+    approvals.set(a.id, a);
+  });
+  approvals.delete(a.id);
+  clearTimeout(a.timer);
+  if (verdict === true) return { allow: true };
+  return { allow: false, message: verdict === false
+    ? 'the person refused this in the Beam app: do not retry it, find another way or ask them'
+    : 'no answer within ' + wait + ' s in the Beam app' };
+}
+
 /* -------------------------------------------------------------- handoff */
 
 /* `beam handoff "<reason>"`: the session's window comes forward with a bar
@@ -890,6 +914,7 @@ async function hubOp(cmd) {
       openProfile(cp.dir, cmd.url);
       return { ok: true, result: { opened: cp.name, dir: cp.dir } };
     }
+    if (cmd.op === 'permit') return { ok: true, result: await permit(cmd) };
     if (cmd.op === 'picked') {
       if (cmd.clear) await direct.clearPicks();
       return { ok: true, result: { picks: direct.picksList(), workMode: workMode(), picker: direct.status().picker,

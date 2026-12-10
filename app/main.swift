@@ -62,6 +62,7 @@ struct Approval: Decodable, Identifiable, Hashable {
     var url: String?
     var isHandoff: Bool { kind == "handoff" }
     var isAccess: Bool { kind == "access" }
+    var isTool: Bool { kind == "tool" }
 }
 
 struct HubEvent: Decodable, Identifiable, Hashable {
@@ -611,8 +612,10 @@ final class Store: ObservableObject {
         for a in list where !notified.contains(a.id) {
             notified.insert(a.id)
             let c = UNMutableNotificationContent()
-            c.title = a.isHandoff ? "Beam ha bisogno di te" : a.isAccess ? "Claude vuole usare un profilo" : "Beam chiede conferma"
+            c.title = a.isHandoff ? "Beam ha bisogno di te" : a.isAccess ? "Claude vuole usare un profilo"
+                : a.isTool ? "Claude chiede il permesso" : "Beam chiede conferma"
             c.body = a.isHandoff ? "\(a.label) · poi premi Continua"
+                : a.isTool ? a.label
                 : a.isAccess ? "Profilo «\(a.label)» · sessione \(a.session)\(a.url.map { " · " + $0 } ?? "")"
                 : "Clic su «\(a.label)» · \(a.profile ?? "") · sessione \(a.session)"
             c.categoryIdentifier = a.isHandoff ? "HANDOFF" : "APPROVAL"
@@ -868,15 +871,23 @@ struct ApprovalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: a.isHandoff ? "person.fill.questionmark" : a.isAccess ? "person.badge.key.fill" : "hand.raised.fill").foregroundStyle(.orange)
-                Text(a.isHandoff ? "Tocca a te: \(a.label)" : a.isAccess ? "Claude vuole usare il profilo «\(a.label)»" : "Clic su «\(a.label)»")
+                Image(systemName: a.isHandoff ? "person.fill.questionmark" : a.isAccess ? "person.badge.key.fill" : a.isTool ? "terminal.fill" : "hand.raised.fill").foregroundStyle(.orange)
+                Text(a.isHandoff ? "Tocca a te: \(a.label)" : a.isAccess ? "Claude vuole usare il profilo «\(a.label)»"
+                     : a.isTool ? (a.what == "Bash" ? "Claude vuole eseguire questo comando" : "Claude vuole usare \(a.what ?? "uno strumento")")
+                     : "Clic su «\(a.label)»")
                     .font(compact ? .callout.weight(.semibold) : .headline).lineLimit(3)
             }
-            Text("\(a.profile ?? "—") · sessione \(a.session)\(a.url.map { " · " + $0 } ?? "")")
-                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            if a.isTool {
+                Text(a.label).font(.callout.monospaced()).lineLimit(compact ? 3 : 8).textSelection(.enabled)
+                    .padding(8).frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            } else {
+                Text("\(a.profile ?? "—") · sessione \(a.session)\(a.url.map { " · " + $0 } ?? "")")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            }
             HStack {
                 Button { store.approve(a, true) } label: {
-                    Label(a.isHandoff ? "Continua" : a.isAccess ? "Consenti" : "Approva", systemImage: a.isHandoff ? "arrow.right" : "checkmark")
+                    Label(a.isHandoff ? "Continua" : (a.isAccess || a.isTool) ? "Consenti" : "Approva", systemImage: a.isHandoff ? "arrow.right" : "checkmark")
                 }
                     .buttonStyle(.borderedProminent).tint(.green)
                     .keyboardShortcut(compact ? nil : .defaultAction)

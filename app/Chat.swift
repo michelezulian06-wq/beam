@@ -92,7 +92,8 @@ final class ChatSession: ObservableObject, Identifiable {
         }
         updated = Date()
         var args = ["-p", "--output-format", "stream-json", "--verbose",
-                    "--allowedTools", "mcp__plugin_beam-chrome_beam,Bash(beam:*),Read,Glob,Grep,Write(~/.beam/lavoro/**),Edit(~/.beam/lavoro/**)",
+                    "--allowedTools", ChatSession.allowed,
+                    "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
                     "--append-system-prompt", systemNote()]
         if let s = claudeSession { args += ["--resume", s] }
         gotResult = false
@@ -101,6 +102,13 @@ final class ChatSession: ObservableObject, Identifiable {
         launch(args, stdin: prompt)
         Chats.shared.save()
     }
+
+    /* senza chiedere: Beam, leggere, e i comandi che guardano soltanto;
+       il resto lo chiede a te nella chat (beam_permit) */
+    static let allowed = (["mcp__plugin_beam-chrome_beam", "Read", "Glob", "Grep",
+                           "Write(~/.beam/lavoro/**)", "Edit(~/.beam/lavoro/**)"] +
+        ["beam", "grep", "head", "tail", "sort", "uniq", "wc", "cat", "ls", "jq", "cut", "tr", "echo", "file"].map { "Bash(\($0):*)" })
+        .joined(separator: ",")
 
     func stop() {
         guard running else { return }
@@ -116,6 +124,7 @@ final class ChatSession: ObservableObject, Identifiable {
     private var env: [String: String] {
         var e = ProcessInfo.processInfo.environment
         e["BEAM_SESSION"] = beamSession
+        e["BEAM_PERMIT"] = "1"
         if !profile.isEmpty { e["BEAM_PROFILE"] = profile }
         /* avviata da un terminale di Claude Code, l'app sembrerebbe annidata */
         e.removeValue(forKey: "CLAUDECODE")
@@ -147,6 +156,9 @@ final class ChatSession: ObservableObject, Identifiable {
         \(pointed)
         \(mode)
         Per i file di lavoro (es. il contenuto di una pagina da modificare: beam_fetch out) usa solo la cartella ~/.beam/lavoro.
+        Per i comandi beam senza uno strumento proprio (html, hover, outline, info…) usa beam_command, non Bash: \
+        BEAM_SESSION e BEAM_PROFILE sono già impostati, non serve export. Un comando fuori dai permessi viene chiesto alla persona \
+        nella chat: aspetta la risposta, e se rifiuta non riprovare.
         """
     }
 
@@ -159,7 +171,9 @@ final class ChatSession: ObservableObject, Identifiable {
         /* una shell di login, così `claude` si trova come nel Terminale */
         p.arguments = ["-lc", "exec claude \"$@\"", "claude"] + args
         p.environment = env
-        p.currentDirectoryURL = FileManager.default.homeDirectoryForCurrentUser
+        /* non la cartella Inizio: cercando file lì, macOS chiederebbe a Beam
+           l'accesso a Musica, Foto, Documenti… */
+        p.currentDirectoryURL = Paths.beamHome.appendingPathComponent("lavoro")
         let out = Pipe(), err = Pipe(), inp = Pipe()
         p.standardOutput = out
         p.standardError = err

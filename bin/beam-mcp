@@ -187,6 +187,48 @@ const TOOLS = [
     args: (a) => a.args }
 ];
 
+/* only for Claude Code started by the Beam app (claude -p --permission-prompt-tool):
+   a tool that is not allowed yet is asked to the person in the app */
+if (process.env.BEAM_PERMIT) {
+  TOOLS.push({ name: 'beam_permit', title: 'Ask the person',
+    description: 'Permission prompt: asks the person in the Beam app whether a tool may run.',
+    inputSchema: { type: 'object', properties: { tool_name: { type: 'string' }, input: { type: 'object' }, tool_use_id: { type: 'string' } },
+      required: ['tool_name', 'input'] },
+    annotations: RO, permit: true, args: () => ['permit'] });
+}
+
+function permitLabel(name, input) {
+  input = input || {};
+  if (input.command) return String(input.command);
+  for (const k of ['url', 'file_path', 'path', 'pattern']) if (input[k]) return name + ' ' + input[k];
+  return name + ' ' + JSON.stringify(input).slice(0, 300);
+}
+
+function hubPost(body) {
+  const http = require('http');
+  const home = process.env.BEAM_HOME || path.join(os.homedir(), '.beam');
+  let token = '';
+  try { token = fs.readFileSync(path.join(home, 'token'), 'utf8').trim(); } catch (e) {}
+  return new Promise((resolve) => {
+    const req = http.request({ host: '127.0.0.1', port: Number(process.env.BEAM_PORT || 8777), path: '/cmd', method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-beam-token': token } }, (res) => {
+      let b = '';
+      res.on('data', (c) => { b += c; });
+      res.on('end', () => { try { resolve(JSON.parse(b)); } catch (e) { resolve({ ok: false, error: 'bad answer from the hub' }); } });
+    });
+    req.on('error', (e) => resolve({ ok: false, error: 'the Beam hub is not running (' + e.code + ')' }));
+    req.end(JSON.stringify(body));
+  });
+}
+
+async function permitCall(input) {
+  const name = String(input.tool_name || '');
+  const r = await hubPost({ op: 'permit', tool: name, what: permitLabel(name, input.input), session: SESSION || 'default', quiet: true });
+  const v = r && r.ok ? r.result : { allow: false, message: (r && r.error) || 'no answer' };
+  const out = v.allow ? { behavior: 'allow', updatedInput: input.input || {} } : { behavior: 'deny', message: v.message || 'refused' };
+  return { content: [{ type: 'text', text: JSON.stringify(out) }] };
+}
+
 function flags(a, keys) {
   const out = [];
   for (const k of keys) if (a[k] != null && a[k] !== '') out.push('--' + k, String(a[k]));
@@ -214,6 +256,7 @@ async function call(name, input) {
   const tool = TOOLS.find((t) => t.name === name);
   if (!tool) throw rpcError(-32602, 'unknown tool: ' + name);
   input = input || {};
+  if (tool.permit) return permitCall(input);
   let args;
   try { args = tool.args(input); }
   catch (e) { return fail('invalid arguments: ' + e.message); }
