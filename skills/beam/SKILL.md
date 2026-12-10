@@ -20,6 +20,20 @@ the extension to `~/.beam/extension` and prints the three steps to load it,
 which the user does by hand. If a command prints `note: the running hub is …`,
 run `beam server --stop` once. `beam ping` returns the id, the version and the panel url.
 
+## Tools or CLI
+
+When the `beam_*` tools are there (the plugin's MCP server: `beam_open`,
+`beam_snap`, `beam_click`, `beam_set`, `beam_state`, `beam_handoff`…), use
+them for page work: they run in the same process as the hub client, with no
+shell and no process start (about 7 ms against about 100 ms a call), and they
+take values as parameters, so quotes and JSON need no escaping. They answer
+the same text as the CLI. Anything without its own tool goes through
+`beam_command` with the argument list (`["viewport","mobile"]`). Use the
+`beam` CLI in Bash when you need the shell: a pipe, a loop over many urls,
+`--out` files. Both drive the chat's window when Claude Code hands the chat
+id to the server; otherwise the tools use a window named `mcp`
+(`beam_command ["sessions"]` shows which).
+
 ## How to work
 
 Do not use `beam shot` by default. Screenshots are for when the user wants a

@@ -1,24 +1,26 @@
 #!/usr/bin/env node
-/* beam-mcp — Beam as an MCP server (stdio), for clients that have no shell:
- * Claude Desktop, Cursor, VS Code, Windsurf, Zed…
+/* beam-mcp — Beam as an MCP server (stdio): Claude Code (through the
+ * plugin), Claude Desktop, Cursor, VS Code, Windsurf, Zed…
  *
- * A thin adapter over the `beam` CLI: every tool runs `bin/beam` with an
- * argument list (never through a shell), so the text that comes back is the
- * same the skill documents, and the hub, token and session rules stay where
- * they are. JSON-RPC 2.0, one message per line, no dependencies. */
+ * A thin adapter over the `beam` CLI: every tool calls the CLI's own main()
+ * in this process with an argument list (no shell, no child process), so the
+ * text that comes back is the same the skill documents, and the hub, token
+ * and session rules stay where they are. JSON-RPC 2.0, one message per line,
+ * no dependencies. Nothing here may write to stdout but send(): it is the
+ * protocol channel. */
 'use strict';
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
-const { execFile } = require('child_process');
 const pkg = require(path.join(__dirname, '..', 'package.json'));
-
-const CLI = path.join(__dirname, 'beam');
+const cli = require('./cli');
 const PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
 
-/* An MCP client starts one server for many chats and exports no chat id: the
-   window is named `mcp` unless BEAM_SESSION says otherwise. */
-const SESSION = process.env.BEAM_SESSION || 'mcp';
+/* The window's session: BEAM_SESSION if set; else the chat id Claude Code or
+   Cursor exported (the same window the `beam` CLI of that chat uses); else
+   `mcp`, for clients that start one server for many chats. */
+const CHAT = process.env.CLAUDE_CODE_SESSION_ID || process.env.CURSOR_CONVERSATION_ID;
+const SESSION = process.env.BEAM_SESSION || (CHAT ? null : 'mcp');
 
 const INSTRUCTIONS = `Beam drives the user's own Chrome, logged into their accounts, as text.
 Flow: beam_open a url once (Beam's own unfocused window, reused) → beam_snap or beam_fields to read
@@ -29,8 +31,14 @@ a visual check or a widget cannot be read from the DOM.
 Rules: never type credentials (if a login form shows, ask the user to log in); preview bulk writes
 with beam_set dry:true; ask the user before saving, publishing, submitting or deleting anything.
 If a call says "extension not connected", ask the user to open the Beam panel in Chrome.
-Before the first beam_open, run beam_command ["profiles"]: if it lists two or more Chrome profiles and
-the user named none, ask which one and pass it as beam_open's profile; later calls follow it.`;
+Before the first beam_open, run beam_command ["profiles"]: a profile marked * is the default and
+"sites:" lists the hosts routed to a profile, so then no question is needed; if it lists two or more
+profiles with neither, and the user named none, ask which one; later calls follow it.
+Actions (click, fill, set, do, press, select, check) answer with "→" lines saying what changed on the
+page (new page, messages, invalid fields, values, requests): read them instead of snapping again.
+"⚠ captcha/login/2fa on the page" means only the user can go on: beam_handoff with what to do.
+Diagnosis: beam_state (compact page state), beam_console (JS errors), beam_network (body:n for one
+request in full), beam_cookies (audit:url checks what a site sets before and after consent).`;
 
 /* ---------------------------------------------------------------- tools */
 
@@ -92,6 +100,57 @@ const TOOLS = [
     inputSchema: S({ target: TARGET, value: str('the value'), frame: FRAME }, ['target', 'value']), annotations: RW,
     args: (a) => ['fill', a.target, String(a.value)].concat(flags(a, ['frame'])) },
 
+  { name: 'beam_press', title: 'Press a key',
+    description: 'Press a key (Enter, Tab, Escape, ArrowDown, Control+a…), optionally clicking a target and typing text first.',
+    inputSchema: S({ key: str('the key'), target: TARGET, text: str('text typed for real before the key'), frame: FRAME }, ['key']), annotations: RW,
+    args: (a) => ['press', a.key].concat(a.target ? [a.target] : [], flags(a, ['text', 'frame'])) },
+
+  { name: 'beam_select', title: 'Choose an option',
+    description: 'Choose an option of a select, by value or by visible label.',
+    inputSchema: S({ target: TARGET, value: str('value or label'), frame: FRAME }, ['target', 'value']), annotations: RW,
+    args: (a) => ['select', a.target, String(a.value)].concat(flags(a, ['frame'])) },
+
+  { name: 'beam_nav', title: 'Navigate the bound tab',
+    description: 'Go to a url in the tab already bound (beam_open binds one), or reload / back / forward.',
+    inputSchema: S({ url: str('the url'), action: { type: 'string', enum: ['reload', 'back', 'forward'], description: 'instead of a url' } }),
+    annotations: RW,
+    args: (a) => a.action ? [a.action] : ['nav', a.url] },
+
+  { name: 'beam_state', title: 'Page state',
+    description: 'Url, title, visible messages, invalid fields, open dialogs, and a login / captcha / 2FA in the way. fields:true adds every field value.',
+    inputSchema: S({ fields: bool('add the field values') }), annotations: RO,
+    args: (a) => ['state'].concat(bools(a, ['fields'])) },
+
+  { name: 'beam_console', title: 'Console and JS errors',
+    description: 'console messages, uncaught errors and Chrome\'s own log of the tab. On from the first call; reload:true reloads to catch the page load.',
+    inputSchema: S({ filter: str('text to keep'), level: { type: 'string', enum: ['error', 'warn'], description: 'minimum level' },
+      reload: bool('reload the page first'), last: num('how many (60)'), clear: bool('empty the log after reading') }), annotations: RO,
+    args: (a) => ['console'].concat(a.filter ? [a.filter] : [], flags(a, ['level', 'last']), bools(a, ['reload', 'clear'])) },
+
+  { name: 'beam_network', title: 'Network requests',
+    description: 'Requests of the bound tab, numbered #n. body:<n> (or body:true for the last match) shows one in full: ' +
+      'headers, form fields, response; cookies, tokens and passwords only as their length.',
+    inputSchema: S({ filter: str('url contains'), type: str('xhr,doc,js,css,img'), method: str('GET, POST…'), failed: bool('errors and >= 400 only'),
+      last: num('how many (50)'), clear: bool('empty the log after reading'), body: { type: ['number', 'boolean'], description: 'request #n in full' },
+      max: num('response characters (4000)') }), annotations: RO,
+    args: (a) => ['network'].concat(a.filter ? [a.filter] : [], flags(a, ['type', 'method', 'last', 'max']), bools(a, ['failed', 'clear']),
+      a.body === true ? ['--body'] : a.body != null && a.body !== false ? ['--body', String(a.body)] : []) },
+
+  { name: 'beam_cookies', title: 'Cookies and consent',
+    description: 'The page\'s cookies (known trackers flagged) and local/sessionStorage. audit:<url> instead opens the url in a fresh ' +
+      'Incognito window and reports what is set and called before consent and after the banner\'s accept click (Google consent mode included).',
+    inputSchema: S({ audit: str('url to audit'), accept: str('target of the accept button, when it is not found by itself'),
+      noAccept: bool('stop before accepting'), wait: num('ms to wait at each step (4000)'), values: bool('show values (cut)') }), annotations: RO,
+    args: (a) => (a.audit ? ['cookies', 'audit', a.audit] : ['cookies']).concat(flags(a, ['accept', 'wait']),
+      a.noAccept ? ['--no-accept'] : [], bools(a, ['values'])) },
+
+  { name: 'beam_handoff', title: 'Hand over to the user',
+    description: 'Bring the window forward with a Continua / Annulla bar and wait (max 290 s) for the user: a captcha, a 2FA code, ' +
+      'a login, a choice only they can make. Answers with the page they left; on Annulla, stop and ask.',
+    inputSchema: S({ reason: str('what the user should do, in their language'), timeout: num('seconds to wait (max 290)') }, ['reason']),
+    annotations: RW,
+    args: (a) => ['handoff', a.reason].concat(flags(a, ['timeout'])) },
+
   { name: 'beam_shot', title: 'Screenshot',
     description: 'A screenshot of the bound tab, returned as an image. Only when the user wants a visual ' +
       'check or the page cannot be read as text.',
@@ -117,16 +176,14 @@ function bools(a, keys) { return keys.filter((k) => a[k] === true).map((k) => '-
 
 /* ------------------------------------------------------------------ run */
 
-function beam(args) {
-  return new Promise((resolve) => {
-    execFile(process.execPath, [CLI].concat(args), {
-      env: Object.assign({}, process.env, { BEAM_SESSION: SESSION }),
-      timeout: 120000,
-      maxBuffer: 64 * 1024 * 1024
-    }, (err, stdout, stderr) => {
-      resolve({ ok: !err, out: String(stdout || '').trimEnd(), err: String(stderr || '').trimEnd() });
-    });
-  });
+async function beam(args) {
+  const out = [], err = [];
+  const env = SESSION ? Object.assign({}, process.env, { BEAM_SESSION: SESSION }) : process.env;
+  let code;
+  try {
+    code = await cli.main(args, { env, out: (s) => out.push(String(s)), err: (s) => err.push(String(s)), write: (s) => out.push(String(s)) });
+  } catch (e) { err.push(String(e && e.message || e)); code = 1; }
+  return { ok: code === 0, out: out.join('\n').trimEnd(), err: err.join('\n').trimEnd() };
 }
 
 /* the CLI refuses anything that is not a known command; this only keeps the
