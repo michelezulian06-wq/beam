@@ -39,6 +39,10 @@ page (new page, messages, invalid fields, values, requests): read them instead o
 "⚠ captcha/login/2fa on the page" means only the user can go on: beam_handoff with what to do.
 Diagnosis: beam_state (compact page state), beam_console (JS errors), beam_network (body:n for one
 request in full), beam_cookies (audit:url checks what a site sets before and after consent).
+"Questo" / "qui" / "this" / "here": the person points at things in their own Chrome (⌥click) — call beam_here
+first; it binds to their tab and lists what they picked, with selector, style, html and WordPress post/block/REST.
+Behind the scenes: beam_fetch changes content through the site's API (WordPress REST) instead of driving the
+editor — follow the person's setting that beam_here prints.
 Downloads: an action that starts one says "→ download: <name>"; beam_command ["downloads","--wait"]
 waits for it and gives the file's path on this Mac.
 "Beam is paused" or "blocked from the profile" come from the person, in the Beam app: stop and ask.`;
@@ -161,6 +165,19 @@ const TOOLS = [
     shot: true,
     args: () => ['shot'] },
 
+  { name: 'beam_here', title: 'Work in the person\'s tab',
+    description: 'Bind to the tab the person is on right now (their own tab and Chrome profile) and get the elements they ' +
+      '⌥clicked in it. Use it first whenever they say "questo", "qui", "this", "here", or talk about a page they are looking at. ' +
+      'Later calls act in that tab; it is theirs, never close it. The answer also says how they want changes made (visual / behind the scenes).',
+    inputSchema: S({}), annotations: RW, args: () => ['here'] },
+  { name: 'beam_fetch', title: 'Request to the page\'s site (behind the scenes)',
+    description: 'A request to the site of the open page, from that page, with the person\'s login — e.g. WordPress REST: ' +
+      'GET /wp-json/wp/v2/pages/12?context=edit, change content.raw, then POST the JSON back (the WordPress nonce is added). ' +
+      'Changes content without opening an editor; then beam_command ["reload"] so the person sees it. Writes wait for approval when the person asked for it.',
+    inputSchema: S({ url: str('path or url on the open page\'s own site'), method: str('GET (default), POST, PUT, PATCH, DELETE'),
+      body: str('request body: JSON text, or @/path/to/file'), out: str('write the whole response body to this file instead of printing it'),
+      max: num('characters of body to print (default 20000)') }, ['url']), annotations: RW,
+    args: (a) => ['fetch', a.url].concat(flags(a, ['method', 'body', 'out', 'max'])) },
   { name: 'beam_command', title: 'Any other beam command',
     description: 'Any other `beam` command, as its argument list: ["nav","<url>"], ["reload"], ["back"], ' +
       '["hover","css=.x"], ["select","label=Status","Draft"], ["check","name=x","off"], ["press","Enter"], ' +

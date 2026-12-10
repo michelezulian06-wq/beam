@@ -92,6 +92,17 @@ struct DirectState: Decodable {
     var enabled: Bool?
 }
 
+struct Pick: Decodable, Identifiable, Hashable {
+    var n: Int
+    var what: String
+    var url: String
+    var title: String?
+    var text: String?
+    var ago: Int?
+    var id: Int { n }
+    var host: String { URL(string: url)?.host ?? url }
+}
+
 struct HubState: Decodable {
     var version: String
     var pid: Int
@@ -102,6 +113,7 @@ struct HubState: Decodable {
     var events: [HubEvent]
     var direct: DirectState?
     var paused: Double?
+    var picks: [Pick]?
 }
 
 struct SessionRow: Decodable, Identifiable, Hashable {
@@ -293,6 +305,8 @@ final class Store: ObservableObject {
     @Published var access: [String: String] = [:]
     @Published var profileGuard: [String: Bool] = [:]
     @Published var thumbsOn = true
+    @Published var pickerOn = true
+    @Published var workMode = "auto"     // auto | visual | background
     @Published var section: Section = .ask
     private let thumbCache = NSCache<NSNumber, NSImage>()
 
@@ -307,6 +321,11 @@ final class Store: ObservableObject {
     var direct: DirectState? { state?.direct }
     var managedProfiles: [BeamProfile] { (state?.profiles ?? []).filter { $0.isManaged } }
     var paused: Bool { state?.paused != nil }
+    var picks: [Pick] { state?.picks ?? [] }
+
+    func clearPicks() {
+        Task { await run("picks", ["op": "picked", "clear": true, "quiet": true]) }
+    }
     var running: HubEvent? { state?.events.last(where: { $0.status == "running" || $0.status == "waiting" }) }
     /* the person's Chrome profiles as cards: direct rows, else the extension's */
     var chromeCards: [BeamProfile] {
@@ -617,6 +636,8 @@ final class Store: ObservableObject {
         access = j["access"] as? [String: String] ?? [:]
         profileGuard = j["profileGuard"] as? [String: Bool] ?? [:]
         thumbsOn = j["thumbs"] as? Bool ?? true
+        pickerOn = j["picker"] as? Bool ?? true
+        workMode = j["workMode"] as? String ?? "auto"
     }
 
     private func readConfig() -> [String: Any] {
@@ -638,6 +659,8 @@ final class Store: ObservableObject {
         j["access"] = access
         j["profileGuard"] = profileGuard
         j["thumbs"] = thumbsOn
+        j["picker"] = pickerOn
+        j["workMode"] = workMode
         try? FileManager.default.createDirectory(at: Paths.beamHome, withIntermediateDirectories: true)
         if let d = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: Paths.config)
@@ -1258,6 +1281,14 @@ struct SettingsView: View {
                 Toggle("Un'immagine della pagina dopo ogni azione (Cronologia)", isOn: $store.thumbsOn)
                     .onChange(of: store.thumbsOn) { _, _ in store.saveConfig() }
                 LabeledContent("Ferma Claude da qualsiasi app", value: HotKey.label)
+                Toggle("⌥clic su un elemento in Chrome per indicarlo a Claude («questo»)", isOn: $store.pickerOn)
+                    .onChange(of: store.pickerOn) { _, _ in store.saveConfig() }
+                Picker("Come Claude fa le modifiche", selection: $store.workMode) {
+                    Text("Auto: decide Claude").tag("auto")
+                    Text("Visivo: nella pagina o nell'editor").tag("visual")
+                    Text("Dietro le quinte: via API, senza editor").tag("background")
+                }
+                .onChange(of: store.workMode) { _, _ in store.saveConfig() }
             } header: { Text("Comodità") } footer: {
                 Text("Le immagini restano solo in memoria nell'hub (le ultime 150) e non arrivano a Claude. Siti, nomi e permessi di ogni profilo sono nella sezione Profili.")
                     .font(.caption).foregroundStyle(.secondary)

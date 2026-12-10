@@ -302,6 +302,44 @@ class Managed {
       waiting: wait && busy(l) ? 'still downloading after ' + wait + ' s' : undefined };
   }
 
+  /* `beam fetch`: a request to the site of the session's page, from that
+     page (Beam's isolated world), so it carries the person's login cookies —
+     the "behind the scenes" way: a site's API instead of its editor. Only
+     the page's own origin. On WordPress (/wp-json/ or ?rest_route=) the REST
+     nonce of the logged-in user is fetched and sent, so writes work. */
+  async fetchIn(b, s, cmd) {
+    const body = cmd.body == null ? undefined : typeof cmd.body === 'string' ? cmd.body : JSON.stringify(cmd.body);
+    let json = false;
+    if (body != null) { try { JSON.parse(body); json = true; } catch (e) {} }
+    const spec = {
+      url: String(cmd.url || ''), method: String(cmd.method || (body != null ? 'POST' : 'GET')).toUpperCase(),
+      body, json, wp: cmd.wp == null ? null : !!cmd.wp, max: Number(cmd.max) || 20000
+    };
+    if (!spec.url) throw new Error('beam fetch <path or url of this site>');
+    const expr = `(async (o) => {
+      const u = new URL(o.url, location.href);
+      if (u.origin !== location.origin) throw new Error('beam fetch only talks to the site of the open page (' + location.origin + '): open a page of ' + u.origin + ' first');
+      const h = {};
+      if (o.json) h['content-type'] = 'application/json';
+      const wp = o.wp != null ? o.wp : /\\/wp-json\\/|[?&]rest_route=/.test(u.pathname + u.search);
+      let nonce = false;
+      if (wp) {
+        try {
+          const r = await fetch(location.origin + '/wp-admin/admin-ajax.php?action=rest-nonce', { credentials: 'include' });
+          const t = (await r.text()).trim();
+          if (r.ok && /^[0-9a-f]{6,20}$/i.test(t)) { h['X-WP-Nonce'] = t; nonce = true; }
+        } catch (e) {}
+      }
+      const r = await fetch(u.href, { method: o.method, headers: h, credentials: 'include',
+        body: o.method === 'GET' || o.method === 'HEAD' ? undefined : o.body });
+      const body = await r.text();
+      return { status: r.status, ok: r.ok, method: o.method, url: r.url, type: (r.headers.get('content-type') || '').split(';')[0],
+        length: body.length, body: body.length > o.max ? body.slice(0, o.max) : body, cut: body.length > o.max,
+        wpNonce: wp ? nonce : undefined };
+    })(${JSON.stringify(spec)})`;
+    return this.iso(b, s, expr);
+  }
+
   /* A small picture of the session's tab, for the Beam app's timeline: the
      visible part of the page, about 640 px wide. Never while a dialog is up
      (the capture would wait for it). */
@@ -1075,6 +1113,8 @@ class Managed {
       }
       case 'network':
         return this.network(b, await this.session(b, sname), cmd);
+      case 'fetch':
+        return this.fetchIn(b, await this.session(b, sname), cmd);
       default: {
         const s = await this.session(b, sname);
         if ((cmd.frame === 'all' || cmd.frame === true)) {

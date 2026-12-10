@@ -24,7 +24,8 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AsyncLocalStorage } = require('async_hooks');
 const { Managed, connect } = require('./managed');
-const { userDataDir, chromeProfiles } = require('./chrome');
+const { userDataDir, chromeProfiles, lastUsedProfile } = require('./chrome');
+const kit = require('./pagekit');
 
 const IDLE_MS = Number(process.env.BEAM_MANAGED_IDLE_MS || 10 * 60 * 1000);
 const ALLOW_MS = 60000;
@@ -46,6 +47,9 @@ class Direct extends Managed {
     this.marks = new Map();     // marker nonce -> profile dir
     this.dir = null;            // fallback outside a command; see `get dir`
     this.lastError = null;
+    this.picks = [];            // elements the person ⌥clicked, oldest first
+    this.activity = new Map();  // targetId -> when the person last used that tab
+    this.pickerOn = () => true; // the hub replaces it (config.json "picker")
   }
 
   portFile() { return path.join(userDataDir(), 'DevToolsActivePort'); }
@@ -62,6 +66,7 @@ class Direct extends Managed {
       waiting: this.waiting,
       profiles: [...this.contexts.keys()],
       sessions: this.b ? [...this.b.sessions].map(([n, s]) => ({ session: n, profile: s.dir })) : [],
+      picker: !!(this.b && this.b.picker),
       error: this.lastError
     };
   }
@@ -112,6 +117,7 @@ class Direct extends Managed {
     this.watchDownloads(b, false);
     await this.downloadEvents(b, null, 'Default');
     this.b = b;
+    if (this.pickerOn()) this.startPicker(b).catch(() => {});
     return b;
   }
 
@@ -128,6 +134,146 @@ class Direct extends Managed {
     if (this.b) { try { this.b.ws.close(); } catch (e) {} }
     this.b = null;
     this.contexts.clear();
+  }
+
+  /* ---------------------------------------------------------- picker */
+
+  /* Every tab of the person's Chrome gets the picker (PICK_JS, in Beam's
+     isolated world): ⌥click marks an element, and any click or key tells
+     the hub which tab the person is on. New tabs and navigations get it too. */
+  async startPicker(b) {
+    if (b.picker) return;
+    b.picker = new Map();       // targetId -> sessionId (null while attaching)
+    b.pickerOff = new Map();    // targetId -> removes its binding listener
+    const watch = (t) => {
+      if (t.type !== 'page' || b.picker.has(t.targetId)) return;
+      if (/^(chrome|devtools|chrome-extension|chrome-untrusted|edge):/.test(t.url || '')) return;
+      this.watchPage(b, t.targetId);
+    };
+    b.offPicker = [
+      b.on('Target.targetCreated', (p) => watch(p.targetInfo)),
+      b.on('Target.targetInfoChanged', (p) => watch(p.targetInfo)),
+      b.on('Target.targetDestroyed', (p) => {
+        b.picker.delete(p.targetId);
+        const off = b.pickerOff.get(p.targetId);
+        if (off) { off(); b.pickerOff.delete(p.targetId); }
+        this.activity.delete(p.targetId);
+        this.picks = this.picks.filter((x) => x.targetId !== p.targetId);
+      })
+    ];
+    await b.call('Target.setDiscoverTargets', { discover: true });
+    for (const t of (await b.call('Target.getTargets', {})).targetInfos) watch(t);
+  }
+
+  async watchPage(b, targetId) {
+    b.picker.set(targetId, null);
+    try {
+      const { sessionId } = await b.call('Target.attachToTarget', { targetId, flatten: true });
+      b.picker.set(targetId, sessionId);
+      b.pickerOff.set(targetId, b.on('Runtime.bindingCalled', (p) => { if (p.name === '__beamPick') this.onPickMessage(targetId, p.payload); }, sessionId));
+      await b.call('Runtime.addBinding', { name: '__beamPick', executionContextName: 'beam-pick' }, sessionId);
+      /* the binding's calls only arrive with Runtime on */
+      await b.call('Runtime.enable', {}, sessionId);
+      await b.call('Page.addScriptToEvaluateOnNewDocument', { source: kit.PICK_JS, worldName: 'beam-pick', runImmediately: true }, sessionId);
+    } catch (e) { b.picker.delete(targetId); }
+  }
+
+  async stopPicker() {
+    const b = this.b;
+    if (!b || !b.picker) return;
+    for (const off of (b.offPicker || []).concat([...b.pickerOff.values()])) { try { off(); } catch (e) {} }
+    for (const sid of b.picker.values()) { if (sid) { try { await b.call('Target.detachFromTarget', { sessionId: sid }); } catch (e) {} } }
+    b.picker = null;
+    this.picks = [];
+  }
+
+  onPickMessage(targetId, payload) {
+    let m;
+    try { m = JSON.parse(payload); } catch (e) { return; }
+    const now = Date.now();
+    this.activity.set(targetId, now);
+    if (m.type === 'reset') this.picks = this.picks.filter((x) => x.targetId !== targetId);
+    else if (m.type === 'unpick') this.picks = this.picks.filter((x) => !(x.targetId === targetId && x.id === m.id));
+    else if (m.type === 'pick' && m.pick) {
+      /* a pick from ten minutes ago is not what "questo" means any more */
+      this.picks = this.picks.filter((x) => now - x.t < 10 * 60000);
+      this.picks.push(Object.assign(m.pick, { targetId, t: now }));
+      if (this.picks.length > 12) this.picks.shift();
+    }
+    if (m.type !== 'active' && this.onPick) { try { this.onPick(); } catch (e) {} }
+  }
+
+  dirOfContext(ctx) {
+    for (const [dir, c] of this.contexts) if (c === ctx) return dir;
+    return null;
+  }
+
+  picksList() {
+    return this.picks.map((p, i) => Object.assign({}, p, { n: i + 1, ago: Math.round((Date.now() - p.t) / 1000) }));
+  }
+
+  async clearPicks() {
+    const b = this.b;
+    const tabs = new Set(this.picks.map((p) => p.targetId));
+    this.picks = [];
+    if (!b || !b.picker) return;
+    for (const t of tabs) {
+      const sid = b.picker.get(t);
+      if (sid) { try { await b.call('Runtime.evaluate', { expression: 'document.dispatchEvent(new Event("__beam_clear_picks"))' }, sid); } catch (e) {} }
+    }
+  }
+
+  /* The tab the person is on: the one they last clicked or typed in (or
+     ⌥clicked), and the Chrome profile it belongs to. A profile Beam has not
+     met yet is recognised by its marker page (open profiles only). */
+  async activeTab() {
+    const b = await this.browser();
+    if (!b.picker) await this.startPicker(b);
+    const pages = (await b.call('Target.getTargets', {})).targetInfos.filter((t) => t.type === 'page');
+    let best = null, at = 0;
+    for (const t of pages) {
+      const a = this.activity.get(t.targetId) || 0;
+      if (a > at) { best = t; at = a; }
+    }
+    if (!best) {
+      throw new Error('Beam does not know yet which tab the person is on: ask them to click once inside it ' +
+        '(or ⌥click the element they mean), then run `beam here` again');
+    }
+    let dir = this.dirOfContext(best.browserContextId);
+    /* the marker opens the Chrome app, so only for Chrome's own data dir */
+    if (!dir && !process.env.BEAM_CHROME_DATA) {
+      for (const d of openProfiles()) {
+        if (this.contexts.has(d)) continue;
+        try { await this.context(b, d); } catch (e) {}
+        dir = this.dirOfContext(best.browserContextId);
+        if (dir) break;
+      }
+    }
+    return { target: best, dir: dir || lastUsedProfile() };
+  }
+
+  /* `beam here`: the session works in the person's own tab from now on
+     (its window, if Beam had opened one, is closed) */
+  async here(sname, tab) {
+    const b = await this.browser();
+    return running.run({ dir: tab.dir }, async () => {
+      let s = b.sessions.get(sname);
+      if (s && s.targetId !== tab.target.targetId) {
+        if (s.own) { try { await b.call('Target.closeTarget', { targetId: s.targetId }); } catch (e) {} }
+        b.sessions.delete(sname);
+        s = null;
+      }
+      if (!s) {
+        s = { targetId: tab.target.targetId, dir: tab.dir, own: false, lastUsed: Date.now() };
+        await this.attach(b, s);
+        b.sessions.set(sname, s);
+      }
+      s.dir = tab.dir;
+      s.lastUsed = Date.now();
+      await this.remember(b, s);
+      return Object.assign(await this.info(b, s), { session: sname, profile: profileName(tab.dir), chrome: tab.dir, here: true,
+        picks: this.picksList().filter((p) => p.targetId === tab.target.targetId) });
+    });
   }
 
   /* Beam never closes the person's browser */
@@ -346,6 +492,15 @@ class Direct extends Managed {
     }
     return r;
   }
+}
+
+/* the profiles open in Chrome right now, per its Local State */
+function openProfiles() {
+  try {
+    const ls = JSON.parse(fs.readFileSync(path.join(userDataDir(), 'Local State'), 'utf8'));
+    const l = (ls.profile && ls.profile.last_active_profiles) || [];
+    return l.length ? l : chromeProfiles().map((p) => p.dir);
+  } catch (e) { return []; }
 }
 
 function downloadDir(dir) {

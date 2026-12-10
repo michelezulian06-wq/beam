@@ -397,6 +397,25 @@ to fix a value: clear the field with `beam fill <target> ""` first.
 `prompt` stops the page and the command says so: answer with
 `beam dialog accept` or `beam dialog dismiss` (`--text` for a prompt) — it is
 a decision like a save, so ask the person when it confirms a destructive action.
+**"Questo", "qui": the person's own tab** (direct mode): the person can ⌥click
+elements in their Chrome — each gets a numbered mark — and then say "questo".
+`beam here` binds the session to the tab they were just using, in its profile,
+and lists what they picked: selector (`css=…`, use it as the target), text,
+computed style, parents, html, and on WordPress the post id, blocks and REST
+path. Later commands act in their tab: it is theirs, never close it (`beam end`
+only lets it go). `beam picked` lists picks without binding; `--clear` forgets them.
+
+**Behind the scenes**: `beam fetch <path>` sends a request to the open page's
+own site, from the page, with the person's login; on WordPress the REST nonce
+is added. To change a block without opening Gutenberg:
+`beam fetch /wp-json/wp/v2/pages/7?context=edit --out /tmp/p.json`, edit
+`content.raw`, then `beam fetch /wp-json/wp/v2/pages/7 --body @/tmp/body.json`
+(`{"content": "…"}`), then `beam reload` so they see it. Keep block markup
+valid (comment delimiters and attributes in step with the html), or the editor
+will call the block invalid. A write is a save: it waits for approval when the
+person asked for it. `beam here` prints the person's preference — visual,
+behind the scenes, or auto — follow it.
+
 **Downloads** (direct and managed): an action that starts one answers with
 `→ download: <name>`. `beam downloads --wait` waits until it finishes and
 prints the file's full path (in your own Chrome, wherever Chrome saves; in a

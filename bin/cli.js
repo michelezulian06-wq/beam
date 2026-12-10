@@ -152,6 +152,13 @@ async function main(argvIn, io) {
                                             reaches the terminal
         beam dialog accept|dismiss [--text T]
                                             answer a confirm()/prompt() (managed profiles)
+        beam here                           work in the tab the person is on (their own tab, their
+                                            profile), with the elements they ⌥clicked in it
+        beam picked [--clear]               the elements the person ⌥clicked in their Chrome ("questo")
+        beam fetch <path> [--body B|@file] [--method M] [--out file] [--max N]
+                                            a request to the open page's own site, with the person's
+                                            login (WordPress REST nonce added): change content
+                                            behind the scenes instead of driving an editor
         beam downloads [--wait [N]]         downloads of this session (else of the browser), with the
                                             file each one landed in; --wait: until they finish (60 s)
 
@@ -313,6 +320,14 @@ async function main(argvIn, io) {
         case 'console':
           if (positional[0] && !opts.filter) cmd.filter = positional[0];
           break;
+        case 'fetch':
+          cmd.url = positional[0];
+          if (cmd.body != null) cmd.body = readArg(String(cmd.body));
+          if (cmd.body != null && cmd.method == null) cmd.method = 'POST';
+          if (cmd.method != null) cmd.method = String(cmd.method).toUpperCase();
+          if (opts.out) { cmd.max = 1e9; delete cmd.out; }
+          cmd.timeout = 60000;
+          break;
         case 'downloads':
           if (cmd.wait === true) cmd.wait = 60;
           if (cmd.wait != null) cmd.timeout = (Number(cmd.wait) + 10) * 1000;
@@ -397,6 +412,33 @@ async function main(argvIn, io) {
       if (op === 'end') {
         return r.ended ? `session ${r.session} ended` + (r.closed != null ? ` · tab ${r.closed} closed` : '')
           : `no session ${r.session}`;
+      }
+      if (op === 'picked' || op === 'here') {
+        const picks = r.picks || [];
+        const out = [];
+        if (op === 'here') {
+          out.push(`working in the person's own tab now: ${r.title || '(no title)'}`, `  ${r.url}  (profile ${r.profile} · tab ${r.tab})`,
+            '  later commands act in this tab; it is theirs: do not close it, `beam end` only lets it go');
+        }
+        if (picks.length) {
+          out.push((op === 'here' ? '' : '') + `the person ⌥clicked ${picks.length === 1 ? 'this element' : 'these ' + picks.length + ' elements'} (what they mean by "questo"):`);
+          for (const p of picks) out.push(renderPick(p));
+        } else if (op === 'picked') {
+          out.push(r.pickerOff ? 'nothing picked: ⌥click is turned off in the Beam app (Impostazioni)'
+            : r.picker ? 'nothing picked: the person can ⌥click elements in their Chrome, then say "questo"'
+              : 'nothing picked: ⌥click works once Beam is connected to Chrome (direct mode)');
+        } else out.push('nothing ⌥clicked in this tab');
+        out.push(MODES[r.workMode || 'auto']);
+        return out.join('\n');
+      }
+      if (op === 'fetch') {
+        const head = `${r.status} ${r.method} ${r.url}  · ${r.type || '?'} · ${r.length} chars` +
+          (r.wpNonce === false ? '  · no WordPress login nonce (not logged in, or not WordPress): writes will be refused' : '');
+        if (opts.out) {
+          fs.writeFileSync(String(opts.out), r.body);
+          return head + `\nbody → ${opts.out}`;
+        }
+        return head + (r.cut ? `  (first ${r.body.length}: --max N, or --out <file> for all of it)` : '') + '\n' + r.body;
       }
       if (op === 'downloads') {
         const l = r.downloads || [];
@@ -576,6 +618,34 @@ async function main(argvIn, io) {
     }
 
     /* what an action changed on the page (direct and managed modes) */
+    function renderPick(p) {
+      const n = '①②③④⑤⑥⑦⑧⑨⑩⑪⑫'[p.n - 1] || '(' + p.n + ')';
+      let host = p.url;
+      try { const u = new URL(p.url); host = u.host + u.pathname; } catch (e) {}
+      const l = [`${n} ${p.what}  — ${host}${p.frame ? ' (inside a frame)' : ''}${p.ago != null ? ` · ${p.ago < 90 ? p.ago + ' s' : Math.round(p.ago / 60) + ' min'} ago` : ''}`];
+      l.push(`   target: css=${p.selector}`);
+      if (p.text) l.push(`   text: ${p.text}`);
+      const st = Object.entries(p.style || {}).map(([k, v]) => `${k}: ${v}`).join('; ');
+      if (st) l.push(`   style: ${st}`);
+      if (p.ancestors && p.ancestors.length) l.push(`   inside: ${p.ancestors.join(' < ')}`);
+      if (p.wp) {
+        const w = [];
+        if (p.wp.post) w.push('post ' + p.wp.post);
+        if (p.wp.blocks) w.push('blocks ' + p.wp.blocks.join(' < '));
+        if (p.wp.rest) w.push('rest ' + p.wp.rest);
+        if (p.wp.edit) w.push('editor ' + p.wp.edit);
+        l.push(`   wordpress: ${w.join(' · ') || 'yes'}`);
+      }
+      if (p.html) l.push(`   html: ${p.html.replace(/\s+/g, ' ')}`);
+      return l.join('\n');
+    }
+
+    const MODES = {
+      auto: 'how to change things (the person\'s setting: auto): on WordPress content prefer `beam fetch` + REST — GET <rest>?context=edit, edit content.raw, POST it back — no editor to open; else work in the page. Then `beam reload` so they see it.',
+      background: 'how to change things (the person\'s setting: behind the scenes): through the site\'s API with `beam fetch` (WordPress: GET <rest>?context=edit, edit content.raw, POST it back), without opening editors; then `beam reload` their tab so they see it.',
+      visual: 'how to change things (the person\'s setting: visual): in the page or the site\'s editor, step by step, where the person can watch — no API calls.'
+    };
+
     function renderEffect(e) {
       if (!e) return '';
       if (e.nothing) return '→ nothing visible changed';

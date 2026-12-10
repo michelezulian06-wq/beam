@@ -56,6 +56,40 @@ function downloadEvent(rec) {
 managed.onDownload = downloadEvent;
 direct.onDownload = downloadEvent;
 
+/* ⌥click in the person's Chrome ("picker": false in config.json turns it off) */
+direct.pickerOn = () => config().picker !== false && config().direct !== false;
+
+/* How the person wants Claude to change things: "visual" (in the page or
+   editor, step by step), "background" (through the site's API, no editor),
+   or "auto" (Claude picks). Set in the app; shown by `here` and `picked`. */
+function workMode() {
+  const m = config().workMode;
+  return m === 'visual' || m === 'background' ? m : 'auto';
+}
+
+/* With the picker on, the hub connects to Chrome by itself — at start, and
+   when Chrome restarts (DevToolsActivePort changes) — so ⌥click works
+   before the first command. Chrome asks "Allow?" each time. */
+let portSeen = 0;
+async function autoConnect() {
+  if (!direct.pickerOn() || !direct.available()) return;
+  let m = 0;
+  try { m = fs.statSync(direct.portFile()).mtimeMs; } catch (e) { return; }
+  const st = direct.status();
+  if (st.connected) {
+    portSeen = m;
+    if (!st.picker && direct.b) direct.startPicker(direct.b).catch(() => {});
+    return;
+  }
+  if (m === portSeen || st.waiting) return;
+  portSeen = m;
+  try { await direct.browser(); } catch (e) {}
+}
+setInterval(() => {
+  if (!direct.pickerOn() && direct.status().picker) { direct.stopPicker().catch(() => {}); return; }
+  autoConnect();
+}, 15000);
+
 /* direct mode: the person's own Chrome over DevTools, when they turned
    remote debugging on in it; "direct": false in config.json turns it off */
 const useDirect = () => config().direct !== false && direct.available();
@@ -110,6 +144,7 @@ function summary(cmd) {
     case 'do': return (cmd.steps || []).length + ' steps: ' + (cmd.steps || []).map((s) => s.op).join(', ');
     case 'press': return String(cmd.key || '') + (cmd.text ? ' + text' : '');
     case 'managed': return [cmd.action, cmd.name].filter(Boolean).join(' ');
+    case 'fetch': return String(cmd.method || 'GET').toUpperCase() + ' ' + String(cmd.url || '');
     default: return String(cmd.target || cmd.sel || cmd.url || cmd.tab || '');
   }
 }
@@ -143,7 +178,7 @@ function logEnd(ev, out) {
    the app's timeline (direct and managed modes; "thumbs": false in
    config.json turns it off). Taken after the answer has gone back, so it
    costs the agent nothing; kept in memory only, the last 150. */
-const THUMB_OPS = new Set(['open', 'nav', 'reload', 'back', 'forward', 'click', 'press', 'fill', 'set', 'do', 'select',
+const THUMB_OPS = new Set(['here', 'open', 'nav', 'reload', 'back', 'forward', 'click', 'press', 'fill', 'set', 'do', 'select',
   'check', 'upload', 'drop', 'drag', 'login', 'handoff', 'dialog', 'viewport']);
 const thumbs = new Map();   // event n -> jpeg Buffer
 const evRoute = new WeakMap();
@@ -168,7 +203,7 @@ function takeThumb(ev, cmd) {
    every command that would touch a page is refused, and whatever is waiting
    for an approval is refused too. Only the app sets it. */
 let paused = null;          // { since } while paused
-const PAUSE_FREE = new Set(['profiles', 'sessions', 'end', 'ping', 'downloads']);
+const PAUSE_FREE = new Set(['profiles', 'sessions', 'end', 'ping', 'downloads', 'picked']);
 const PAUSED_MSG = 'Beam is paused: the person pressed Stop in the Beam app. Stop here, do not retry, and ask them what to do';
 
 function setPaused(on) {
@@ -289,7 +324,11 @@ async function guard(r, cmd, ev) {
   if (!(own != null ? own : cfg.guard)) return null;
   const steps = cmd.op === 'do' ? (cmd.steps || []) : [cmd];
   let hit = null;
-  for (const st of steps) {
+  /* a write through the site's API is a save like any other */
+  if (cmd.op === 'fetch' && !/^(GET|HEAD)$/i.test(String(cmd.method || 'GET'))) {
+    hit = String(cmd.method).toUpperCase() + ' ' + String(cmd.url || '').slice(0, 140);
+  }
+  for (const st of hit ? [] : steps) {
     if (st.op !== 'click') continue;
     const lab = await targetLabel(r, cmd, st.target, st.frame != null ? st.frame : cmd.frame);
     if (lab && COMMIT_RE.test(lab)) { hit = lab.slice(0, 160); break; }
@@ -851,6 +890,11 @@ async function hubOp(cmd) {
       openProfile(cp.dir, cmd.url);
       return { ok: true, result: { opened: cp.name, dir: cp.dir } };
     }
+    if (cmd.op === 'picked') {
+      if (cmd.clear) await direct.clearPicks();
+      return { ok: true, result: { picks: direct.picksList(), workMode: workMode(), picker: direct.status().picker,
+        pickerOff: !direct.pickerOn() } };
+    }
     if (cmd.op === 'direct') {
       const a = cmd.action || 'status';
       if (a === 'connect') await direct.browser();
@@ -905,6 +949,7 @@ async function dispatchInner(cmd, ev) {
   const explicit = cmd.profile != null && cmd.profile !== '' && cmd.profile !== true;
   const sources = live().length + managed.live.size + (direct.status().connected ? 1 : 0);
   if (cmd.op === 'sessions' && !explicit && sources > 1) return sessionsEverywhere(cmd, timeoutMs);
+  if (cmd.op === 'here') return here(cmd, ev);
   const r = await route(cmd);
   if (!r.conn && !r.managed && !r.direct) return { ok: false, error: r.error };
   if (ev) { ev.profile = routeLabel(r); evRoute.set(ev, r); }
@@ -929,6 +974,29 @@ async function dispatchInner(cmd, ev) {
     for (const k of allowedSessions) if (k.endsWith('|' + sn)) allowedSessions.delete(k);
   }
   return out;
+}
+
+/* `beam here`: the session moves into the tab the person is on, in its
+   profile, with the elements they ⌥clicked there */
+async function here(cmd, ev) {
+  if (!useDirect()) {
+    return { ok: false, error: '`beam here` needs direct mode: remote debugging on in chrome://inspect/#remote-debugging' };
+  }
+  const session = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
+  let tab;
+  try { tab = await direct.activeTab(); } catch (e) { return { ok: false, error: String(e.message || e) }; }
+  const r = { direct: tab.dir };
+  if (ev) { ev.profile = routeLabel(r); evRoute.set(ev, r); }
+  const denied = await access(r, cmd, ev);
+  if (denied) return denied;
+  if (paused) return { ok: false, error: PAUSED_MSG };
+  try {
+    const res = await direct.here(session, tab);
+    bound.set(session, 'chrome:' + tab.dir);
+    bySite.delete(session);
+    res.workMode = workMode();
+    return { ok: true, result: res };
+  } catch (e) { return { ok: false, error: String(e.message || e) }; }
 }
 
 /* ------------------------------------------------------------------ http */
@@ -965,6 +1033,7 @@ const server = http.createServer((req, res) => {
       events: events.slice(-300),
       direct: Object.assign(direct.status(), { enabled: config().direct !== false }),
       paused: paused ? paused.since : null,
+      picks: direct.picksList().map((p) => ({ n: p.n, what: p.what, url: p.url, title: p.title, text: (p.text || '').slice(0, 80), ago: p.ago })),
       config: config()
     });
   }
@@ -1028,6 +1097,7 @@ setInterval(() => {
 
 server.listen(PORT, '127.0.0.1', () => {
   process.stdout.write('beam server on 127.0.0.1:' + PORT + '\n');
+  autoConnect();
 });
 server.on('error', (e) => {
   process.stderr.write('beam server: ' + e.message + '\n');

@@ -274,6 +274,14 @@ bash app/build.sh        # → /Applications/Beam.app
   every command (targets and urls, never typed values) with a small picture
   of the page after each action (in memory, the last 150; `thumbs: false`
   turns it off) and finished downloads with their file.
+- **Point, then ask** (direct mode): ⌥click elements in your Chrome — they get
+  numbered marks — and say "questo" to Claude. `beam here` binds to the tab you
+  were using, with what you picked (selector, style, html, WordPress post, blocks
+  and REST path); `beam picked` lists them. The app shows them above the chat.
+- **Behind the scenes**: `beam fetch <path>` calls the open page's own site with
+  your login (WordPress REST nonce added), so a block can change without opening
+  Gutenberg; writes wait for approval. In the app: changes **auto / visual /
+  behind the scenes** (`workMode`).
 - **Downloads** (direct and managed): an action that starts one says
   `→ download: <name>`; `beam downloads --wait` gives the file's path.
 - **Approvals**: with "Ask before saving" on, a click on Save / Update /
@@ -288,7 +296,7 @@ Settings live in `~/.beam/config.json` (the hub reads it too):
 (`{"michele": "Profile 1"}` when a Beam panel name differs from the Chrome
 profile's), `sites` (`{"search.google.com": "Profile 1"}`), `access`
 (`{"Profile 3": "block", "managed:seo": "ask"}`), `profileGuard`
-(`{"Default": true}`), `thumbs`, `nodePath`. Managed profiles need Node 22+.
+(`{"Default": true}`), `thumbs`, `picker` (⌥click, default on), `workMode`, `nodePath`. Managed profiles need Node 22+.
 
 ## How it is built
 

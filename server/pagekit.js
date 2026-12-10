@@ -233,4 +233,200 @@ const FIND_ACCEPT_JS = `(() => {
   return { sel: '[data-beam-accept="1"]', text: (el.innerText || el.value || '').trim().slice(0, 60) };
 })()`;
 
-module.exports = { STATE_JS, diffState, bannerJs, storageJs, cookieRows, consentHit, site, FIND_ACCEPT_JS, TRACKERS };
+
+/* ---------------------------------------------------------------- picker */
+
+/* ⌥click in the person's own Chrome (direct mode): the element is marked
+ * with a number and its description goes to the hub, so the person can say
+ * "questo" to Claude. Runs in Beam's isolated world of every tab (the page
+ * cannot see it); `__beamPick` is a binding that reaches only the hub. Also
+ * reports which tab the person last used, for `beam here`. A ⌥click never
+ * reaches the page (no link download, no editor reaction). */
+const PICK_JS = `(() => {
+  if (window.__beamPicker) return;
+  window.__beamPicker = true;
+  const top = window === window.top;
+  const send = (o) => { try { __beamPick(JSON.stringify(o)); } catch (e) {} };
+  let lastActive = 0;
+  const active = () => {
+    const n = Date.now();
+    if (n - lastActive < 1500) return;
+    lastActive = n;
+    send({ type: 'active', url: location.href, title: document.title });
+  };
+  if (top) {
+    addEventListener('pointerdown', active, true);
+    addEventListener('keydown', active, true);
+    addEventListener('focus', active, true);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') active(); });
+    if (document.visibilityState === 'visible' && document.hasFocus()) active();
+  }
+
+  let host = null, root = null, hover = null, toastEl = null, seq = 0, lastPick = 0;
+  const marks = [];
+  const CSS_TEXT = '.box{position:fixed;border:2px solid #7c3aed;background:rgba(124,58,237,.10);border-radius:3px}' +
+    '.lab{position:fixed;font:600 11px -apple-system,system-ui,sans-serif;color:#fff;background:#7c3aed;padding:2px 6px;border-radius:4px;white-space:nowrap;max-width:60vw;overflow:hidden;text-overflow:ellipsis}' +
+    '.mark{position:fixed;border:2px solid #2563eb;background:rgba(37,99,235,.06);border-radius:3px}' +
+    '.num{position:fixed;width:20px;height:20px;border-radius:10px;background:#2563eb;color:#fff;font:700 12px/20px -apple-system,system-ui,sans-serif;text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.35)}' +
+    '.toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#111;color:#fff;font:500 13px -apple-system,system-ui,sans-serif;padding:9px 14px;border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.3)}' +
+    '*{pointer-events:none}';
+  function ensure() {
+    if (host && host.isConnected) return;
+    host = document.createElement('beam-pick');
+    host.style.cssText = 'all:initial;position:fixed;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647';
+    root = host.attachShadow({ mode: 'closed' });
+    const st = document.createElement('style');
+    st.textContent = CSS_TEXT;
+    root.append(st);
+    if (hover) root.append(hover.box, hover.lab);
+    for (const m of marks) root.append(m.box, m.num);
+    if (toastEl) root.append(toastEl);
+    document.documentElement.appendChild(host);
+  }
+  const cls = (el) => (typeof el.className === 'string' ? el.className : (el.getAttribute && el.getAttribute('class')) || '').trim().split(/\\s+/).filter(Boolean);
+  function label(el) {
+    let s = el.tagName.toLowerCase();
+    const c = cls(el).slice(0, 2);
+    if (el.id) s += '#' + el.id; else if (c.length) s += '.' + c.join('.');
+    const t = String(el.innerText || el.value || el.alt || '').trim().replace(/\\s+/g, ' ').slice(0, 30);
+    return t ? s + ' «' + t + '»' : s;
+  }
+  function place(div, r) {
+    div.style.left = r.left + 'px'; div.style.top = r.top + 'px';
+    div.style.width = r.width + 'px'; div.style.height = r.height + 'px';
+  }
+  function showHover(el) {
+    ensure();
+    if (!hover) {
+      hover = { box: document.createElement('div'), lab: document.createElement('div') };
+      hover.box.className = 'box'; hover.lab.className = 'lab';
+      root.append(hover.box, hover.lab);
+    }
+    const r = el.getBoundingClientRect();
+    place(hover.box, r);
+    const on = marks.some((m) => m.el === el);
+    hover.lab.textContent = (on ? '⌥clic: togli ' : '⌥clic: indica ') + label(el);
+    hover.lab.style.left = Math.max(0, r.left) + 'px';
+    hover.lab.style.top = (r.top > 22 ? r.top - 20 : r.bottom + 2) + 'px';
+    hover.box.style.display = hover.lab.style.display = '';
+  }
+  function hideHover() { if (hover) hover.box.style.display = hover.lab.style.display = 'none'; }
+  function redraw() {
+    marks.forEach((m, i) => {
+      const r = m.el.getBoundingClientRect();
+      place(m.box, r);
+      m.num.textContent = String(i + 1);
+      m.num.style.left = Math.max(0, r.left - 10) + 'px';
+      m.num.style.top = Math.max(0, r.top - 10) + 'px';
+    });
+  }
+  addEventListener('scroll', () => { if (marks.length) redraw(); }, true);
+  addEventListener('resize', () => { if (marks.length) redraw(); });
+  function toast(t) {
+    ensure();
+    if (!toastEl) { toastEl = document.createElement('div'); toastEl.className = 'toast'; root.append(toastEl); }
+    toastEl.textContent = t;
+    toastEl.style.display = '';
+    clearTimeout(toast.t);
+    toast.t = setTimeout(() => { toastEl.style.display = 'none'; }, 2800);
+  }
+  function selector(el) {
+    const uniq = (s) => { try { return document.querySelectorAll(s).length === 1; } catch (e) { return false; } };
+    if (el.id && uniq('#' + CSS.escape(el.id))) return '#' + CSS.escape(el.id);
+    const parts = [];
+    for (let n = el; n && n.nodeType === 1 && n !== document.documentElement; n = n.parentElement) {
+      if (n.id && uniq('#' + CSS.escape(n.id))) { parts.unshift('#' + CSS.escape(n.id)); break; }
+      let p = n.tagName.toLowerCase();
+      const c = cls(n).filter((x) => !/^(is-|has-focus|hover|active|focus)/.test(x)).slice(0, 2);
+      if (c.length) p += '.' + c.map((x) => CSS.escape(x)).join('.');
+      const sib = n.parentElement ? [...n.parentElement.children].filter((x) => x.tagName === n.tagName) : [];
+      if (sib.length > 1) p += ':nth-of-type(' + (sib.indexOf(n) + 1) + ')';
+      parts.unshift(p);
+      if (uniq(parts.join(' > '))) break;
+    }
+    return parts.join(' > ');
+  }
+  const STYLE = ['display', 'color', 'background-color', 'background-image', 'font-family', 'font-size', 'font-weight',
+    'line-height', 'letter-spacing', 'text-transform', 'text-align', 'padding', 'margin', 'border', 'border-radius',
+    'box-shadow', 'width', 'height', 'gap'];
+  function wpInfo(el) {
+    const out = {};
+    const m = /(?:^|\\s)(?:postid|page-id)-(\\d+)/.exec(document.body ? document.body.className : '');
+    if (m) out.post = Number(m[1]);
+    const alt = document.querySelector('link[rel="alternate"][type="application/json"][href*="wp-json"],link[rel="alternate"][type="application/json"][href*="rest_route"]');
+    if (alt) out.rest = alt.getAttribute('href');
+    const ed = document.querySelector('#wp-admin-bar-edit > a');
+    if (ed) out.edit = ed.href;
+    const blocks = [];
+    for (let n = el; n && n !== document.body && blocks.length < 3; n = n.parentElement) {
+      const b = cls(n).find((x) => /^wp-block-[a-z0-9-]+$/.test(x));
+      if (b && blocks[blocks.length - 1] !== b.slice(9)) blocks.push(b.slice(9));
+    }
+    if (blocks.length) out.blocks = blocks;
+    const isWp = m || alt || blocks.length || document.querySelector('link[href*="/wp-content/"],script[src*="/wp-content/"],script[src*="/wp-includes/"]');
+    return isWp ? out : undefined;
+  }
+  function drop(m) { m.box.remove(); m.num.remove(); }
+  function pick(el) {
+    ensure();
+    const i = marks.findIndex((m) => m.el === el);
+    if (i >= 0) {
+      const m = marks.splice(i, 1)[0];
+      drop(m);
+      redraw();
+      send({ type: 'unpick', id: m.id });
+      toast(marks.length ? 'Tolto · ' + marks.length + (marks.length === 1 ? ' elemento indicato' : ' elementi indicati') : 'Nessun elemento indicato');
+      return;
+    }
+    /* after three quiet minutes a ⌥click starts a new series */
+    if (marks.length && Date.now() - lastPick > 180000) { marks.splice(0).forEach(drop); send({ type: 'reset' }); }
+    lastPick = Date.now();
+    const id = ++seq + '-' + Math.random().toString(36).slice(2, 6);
+    const box = document.createElement('div'); box.className = 'mark';
+    const num = document.createElement('div'); num.className = 'num';
+    root.append(box, num);
+    marks.push({ id, el, box, num });
+    redraw();
+    const cs = getComputedStyle(el);
+    const style = {};
+    for (const k of STYLE) {
+      const v = cs.getPropertyValue(k);
+      if (v && !/^(none|normal|auto|0px|rgba\\(0, 0, 0, 0\\)|0px none rgb\\(0, 0, 0\\))$/.test(v)) style[k] = v.length > 120 ? v.slice(0, 120) + '…' : v;
+    }
+    const attrs = {};
+    for (const a of ['id', 'class', 'href', 'src', 'alt', 'name', 'type', 'role', 'aria-label', 'title', 'placeholder']) {
+      const v = el.getAttribute(a);
+      if (v) attrs[a] = v.slice(0, 200);
+    }
+    const anc = [];
+    for (let n = el.parentElement; n && n !== document.body && anc.length < 4; n = n.parentElement) anc.push(label(n));
+    const r = el.getBoundingClientRect();
+    const html = el.outerHTML;
+    send({ type: 'pick', pick: { id, url: location.href, title: document.title, frame: !top, selector: selector(el), what: label(el),
+      tag: el.tagName.toLowerCase(), text: String(el.innerText || el.value || '').trim().replace(/\\s+/g, ' ').slice(0, 300),
+      attrs, style, ancestors: anc, html: html.length > 1500 ? html.slice(0, 1500) + '…' : html,
+      rect: { x: Math.round(r.left + scrollX), y: Math.round(r.top + scrollY), w: Math.round(r.width), h: Math.round(r.height) },
+      wp: wpInfo(el) } });
+    toast(marks.length + (marks.length === 1 ? ' elemento indicato' : ' elementi indicati') + ' · ora scrivi a Claude «questo…»');
+  }
+  /* the hub clears the marks (beam picked --clear, a new chat) */
+  document.addEventListener('__beam_clear_picks', () => { marks.splice(0).forEach(drop); hideHover(); });
+  const under = (e) => { const p = e.composedPath ? e.composedPath()[0] : e.target; return p && p.nodeType === 1 ? p : e.target; };
+  addEventListener('mousemove', (e) => {
+    if (!e.altKey) return hideHover();
+    const t = under(e);
+    if (t && t !== host && t.nodeType === 1) showHover(t);
+  }, true);
+  addEventListener('keyup', (e) => { if (e.key === 'Alt') hideHover(); }, true);
+  addEventListener('blur', hideHover);
+  const eat = (e) => { if (e.altKey && e.button === 0) { e.preventDefault(); e.stopImmediatePropagation(); } };
+  for (const ev of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'dblclick']) addEventListener(ev, eat, true);
+  addEventListener('click', (e) => {
+    if (!e.altKey || e.button !== 0) return;
+    e.preventDefault(); e.stopImmediatePropagation();
+    const t = under(e);
+    if (t && t !== host && t.nodeType === 1) pick(t);
+  }, true);
+})()`;
+
+module.exports = { PICK_JS, STATE_JS, diffState, bannerJs, storageJs, cookieRows, consentHit, site, FIND_ACCEPT_JS, TRACKERS };

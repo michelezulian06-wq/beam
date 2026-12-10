@@ -85,6 +85,18 @@ final class ChatStore: ObservableObject {
     private func systemNote() -> String {
         let p = target
         let name = p?.name ?? profile
+        let picks = store.picks
+        let pointed = picks.isEmpty
+            ? "Se la persona dice «questo» o «qui», parla della scheda che ha davanti nel suo Chrome: chiama beam_here per primo."
+            : "La persona ha indicato con ⌥clic \(picks.count == 1 ? "un elemento" : "\(picks.count) elementi") nel suo Chrome (" +
+              picks.map { "\($0.n). \($0.what) su \($0.host)" }.joined(separator: "; ") +
+              "): quando dice «questo» intende quelli. Chiama beam_here per primo: lavori nella sua scheda e hai selettore, stile, html e dati WordPress."
+        let mode: String
+        switch store.workMode {
+        case "visual": mode = "La persona vuole le modifiche in modo visivo: nella pagina o nell'editor del sito, passo per passo, niente chiamate API."
+        case "background": mode = "La persona vuole le modifiche dietro le quinte: tramite l'API del sito con beam_fetch (WordPress REST: GET ?context=edit, modifica content.raw, POST), senza aprire editor; poi ricarica la sua scheda perché veda il risultato."
+        default: mode = "Per i contenuti WordPress preferisci beam_fetch con la REST API (più veloce, nessun editor da aprire), poi ricarica la scheda; altrimenti lavora nella pagina."
+        }
         return """
         Stai rispondendo dall'app Beam per Mac: chi scrive vede solo le tue risposte di testo e le righe \
         dei comandi Beam, non un terminale. Rispondi in italiano, breve e concreto.
@@ -93,13 +105,16 @@ final class ChatStore: ObservableObject {
         La finestra di questa chat è la sessione Beam "\(beamSession)".
         Prima di salvare, pubblicare, inviare o eliminare qualcosa, fermati e chiedi conferma nella \
         risposta: la persona risponde con il messaggio successivo.
+        \(pointed)
+        \(mode)
+        Per i file di lavoro (es. il contenuto di una pagina da modificare: beam_fetch out) usa solo la cartella ~/.beam/lavoro.
         """
     }
 
     private func askClaude(_ text: String) {
         items.append(Item(kind: .user, text: text))
         var args = ["-p", "--output-format", "stream-json", "--verbose",
-                    "--allowedTools", "mcp__plugin_beam-chrome_beam,Bash(beam:*),Read,Glob,Grep",
+                    "--allowedTools", "mcp__plugin_beam-chrome_beam,Bash(beam:*),Read,Glob,Grep,Write(~/.beam/lavoro/**),Edit(~/.beam/lavoro/**)",
                     "--append-system-prompt", systemNote()]
         if let s = claudeSession { args += ["--resume", s] }
         gotResult = false
@@ -136,6 +151,7 @@ final class ChatStore: ObservableObject {
        `raw`: the line is a shell command the person typed themselves */
     private func launch(_ cmd: String, _ args: [String], stdin: String?, raw: Bool = false,
                         onLine: @escaping (String) -> Void, onExit: @escaping (Int32) -> Void) {
+        try? FileManager.default.createDirectory(at: Paths.beamHome.appendingPathComponent("lavoro"), withIntermediateDirectories: true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         p.arguments = raw ? ["-lc", cmd] : ["-lc", "exec \(cmd) \"$@\"", cmd] + args
@@ -335,6 +351,13 @@ struct ChatView: View {
                     ForEach(ChatStore.Mode.allCases) { Text($0.rawValue).tag($0) }
                 }
                 .pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                Picker("Modifiche", selection: Binding(get: { store.workMode }, set: { store.workMode = $0; store.saveConfig() })) {
+                    Text("Auto").tag("auto")
+                    Text("Visivo").tag("visual")
+                    Text("Dietro le quinte").tag("background")
+                }
+                .pickerStyle(.menu).fixedSize()
+                .help("Come Claude fa le modifiche: nella pagina/editor (visivo) o tramite l'API del sito, senza aprire l'editor (dietro le quinte)")
                 Spacer()
                 if let n = store.lastThumb(session: chat.beamSession) {
                     ThumbView(n: n, width: 72).help("La finestra di questa chat (clic per ingrandire)")
@@ -370,6 +393,7 @@ struct ChatView: View {
             }
 
             Divider()
+            if !store.picks.isEmpty { PicksBar() }
             HStack(alignment: .bottom, spacing: 10) {
                 TextField(chat.mode == .claude ? "Scrivi a Claude… (Invio per mandare, ⌥Invio per andare a capo)"
                                                : "es. open https://example.com   ·   text --grep prezzo   ·   downloads --wait",
@@ -416,7 +440,7 @@ struct ChatView: View {
     var empty: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Chiedi a Claude di lavorare nel browser").font(.title2.weight(.semibold))
-            Text("Scegli il profilo in alto: Claude apre la sua finestra lì, con i tuoi accessi. Quello che fa lo vedi qui riga per riga, e nella Cronologia con le immagini. Prima di salvare o pubblicare ti chiede conferma.")
+            Text("Scegli il profilo in alto: Claude apre la sua finestra lì, con i tuoi accessi. Oppure tieni premuto ⌥ e clicca un elemento nel tuo Chrome, poi scrivi «questo…»: Claude lavora nella tua scheda. Prima di salvare o pubblicare ti chiede conferma.")
                 .foregroundStyle(.secondary)
             ForEach(examples, id: \.self) { ex in
                 Button { draft = ex; focused = true } label: {
@@ -437,10 +461,42 @@ struct ChatView: View {
     }
 
     let examples = [
+        "Questo pulsante fallo con gli angoli arrotondati e il testo in maiuscolo",
         "Apri Search Console e controlla se https://fractotum.com/ è indicizzata",
         "Controlla se il banner cookie di farmerbit.it blocca Google Analytics prima del consenso",
         "Apri la bacheca WordPress di questo sito e dimmi quali plugin chiedono un aggiornamento",
     ]
+}
+
+/* what the person ⌥clicked in Chrome, ready for "questo" */
+struct PicksBar: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cursorarrow.click.2").foregroundStyle(.blue)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(store.picks) { p in
+                        HStack(spacing: 5) {
+                            Text("\(p.n)").font(.caption2.bold()).foregroundStyle(.white)
+                                .frame(width: 16, height: 16).background(Circle().fill(Color.blue))
+                            Text(p.what).lineLimit(1)
+                            Text(p.host).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .font(.caption)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(Capsule().fill(Color.blue.opacity(0.10)))
+                        .help(p.title.map { "\($0)\n\(p.url)" } ?? p.url)
+                    }
+                }
+            }
+            Text("«questo» = \(store.picks.count == 1 ? "lui" : "loro")").font(.caption).foregroundStyle(.secondary)
+            Button { store.clearPicks() } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.borderless).foregroundStyle(.secondary).help("Togli gli elementi indicati")
+        }
+        .padding(.horizontal, 14).padding(.vertical, 7)
+        .background(Color.blue.opacity(0.04))
+    }
 }
 
 struct ChatItemView: View {
