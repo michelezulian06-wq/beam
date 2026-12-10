@@ -246,6 +246,13 @@ bash app/build.sh        # → /Applications/Beam.app
 
 - **Hub**: the app carries its own copy of Beam and keeps the hub running
   (it stays up when the app quits, as when the CLI starts it).
+- **Direct mode, no extension**: turn on remote debugging once in
+  `chrome://inspect/#remote-debugging` (Chrome 144+). The hub then drives your
+  own Chrome over DevTools — every profile, your logins, real clicks and keys,
+  dialogs, network log, background screenshots. Chrome asks "Allow?" once per
+  Chrome or hub start, and shows its "controlled by automated software" bar
+  while connected. A profile is told apart by opening a marker page of the
+  hub in it; `profileMap` gives Beam names to Chrome profiles.
 - **Profiles**: your Chrome profiles (connected or not: `--profile <name>`
   opens Chrome on one by itself), and **managed profiles** — Chrome instances
   Beam starts with their own user-data-dir and drives over DevTools, headless,
@@ -261,7 +268,7 @@ bash app/build.sh        # → /Applications/Beam.app
   was saved for.
 
 Settings live in `~/.beam/config.json` (the hub reads it too):
-`guard`, `approvalTimeout`, `autoLaunch`, `profileMap`
+`direct` (default on), `defaultProfile`, `guard`, `approvalTimeout`, `autoLaunch`, `profileMap`
 (`{"michele": "Profile 1"}` when a Beam panel name differs from the Chrome
 profile's), `nodePath`. Managed profiles need Node 22+.
 
@@ -273,6 +280,7 @@ profile's), `nodePath`. Managed profiles need Node 22+.
 | converter | `bin/beam-mdconv` | Markdown → Gutenberg blocks / HTML / text |
 | MCP server | `bin/beam-mcp` | stdio MCP, a thin adapter that runs `bin/beam` |
 | hub | `server/server.js` | HTTP for the CLI, WebSocket for Chrome. 127.0.0.1 only, executes nothing |
+| direct mode | `server/direct.js` | the person's own Chrome over DevTools, every profile, no extension |
 | managed profiles | `server/managed.js` | starts Chrome on its own profile and drives it over DevTools with the same agent |
 | Chrome profiles | `server/chrome.js` | reads Chrome's Local State, opens a profile |
 | Mac app | `app/main.swift` · `app/build.sh` | dashboard, approvals, Keychain credentials |

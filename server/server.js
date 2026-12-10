@@ -27,8 +27,9 @@ const os = require('os');
 const path = require('path');
 
 const { execFile } = require('child_process');
-const { chromeProfiles, resolveProfile, openProfile } = require('./chrome');
+const { chromeProfiles, resolveProfile, openProfile, lastUsedProfile } = require('./chrome');
 const { Managed } = require('./managed');
+const { Direct, profileName } = require('./direct');
 
 const VERSION = require(path.join(__dirname, '..', 'package.json')).version;
 const PORT = Number(process.env.BEAM_PORT || 8777);
@@ -42,6 +43,11 @@ const bound = new Map();    // session name -> profile key it was opened in ('ma
 let seq = 0;
 
 const managed = new Managed(HOME);
+const direct = new Direct(HOME, PORT);
+
+/* direct mode: the person's own Chrome over DevTools, when they turned
+   remote debugging on in it; "direct": false in config.json turns it off */
+const useDirect = () => config().direct !== false && direct.available();
 
 /* ---------------------------------------------------------------- config */
 
@@ -115,7 +121,7 @@ let appSeen = 0;            // last time the Beam app asked for /state
 const refCache = new Map(); // profile key | session -> Map(ref -> description)
 
 function cacheKey(r, cmd) {
-  return (r.conn ? r.conn.key : 'managed:' + r.managed) + '|' + (cmd.session || 'default');
+  return (r.conn ? r.conn.key : r.direct ? 'chrome:' + r.direct : 'managed:' + r.managed) + '|' + (cmd.session || 'default');
 }
 
 function cacheRefs(r, cmd, out) {
@@ -175,7 +181,7 @@ async function guard(r, cmd, ev) {
       'but the Beam app is not running: open it to approve, or turn the guard off' };
   }
   const wait = Number(cfg.approvalTimeout || 180);
-  const a = { id: ++apSeq, t: Date.now(), session: cmd.session || 'default', profile: r.conn ? label(r.conn) : r.managed,
+  const a = { id: ++apSeq, t: Date.now(), session: cmd.session || 'default', profile: routeLabel(r),
     op: cmd.op, label: hit, what: ev ? ev.what : '' };
   if (ev) ev.status = 'waiting';
   const verdict = await new Promise((resolve) => {
@@ -478,6 +484,10 @@ async function route(cmd) {
   const session = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
   if (cmd.profile != null && cmd.profile !== '' && cmd.profile !== true) {
     const want = String(cmd.profile);
+    if (useDirect() && !managed.has(want)) {
+      const cp = resolveProfile(want, config());
+      if (cp) { bound.set(session, 'chrome:' + cp.dir); return { direct: cp.dir }; }
+    }
     const r = find(want);
     if (r.conn) { bound.set(session, r.conn.key); return r; }
     if (managed.has(want)) {
@@ -505,6 +515,7 @@ async function route(cmd) {
   const all = live();
   if (bound.has(session) && cmd.op !== 'sessions') {
     const key = bound.get(session);
+    if (key.startsWith('chrome:')) return { direct: key.slice(7) };
     if (key.startsWith('managed:')) {
       const name = key.slice(8);
       if (managed.has(name)) return { managed: name };
@@ -515,8 +526,19 @@ async function route(cmd) {
     return { error: 'session ' + session + ' was opened in the Chrome profile ' + key +
       ', which is no longer connected: reopen that profile, or `beam end` the session' };
   }
+  if (useDirect()) {
+    const cfg = config();
+    const cp = cfg.defaultProfile ? resolveProfile(cfg.defaultProfile, cfg) : null;
+    return { direct: cp ? cp.dir : lastUsedProfile() };
+  }
   if (!all.length) return { error: NOT_CONNECTED };
   return { conn: all[0] };
+}
+
+function routeLabel(r) {
+  if (r.conn) return label(r.conn);
+  if (r.direct) return profileName(r.direct);
+  return r.managed;
 }
 
 function send(conn, cmd, timeoutMs) {
@@ -543,7 +565,10 @@ function send(conn, cmd, timeoutMs) {
 /* the extension of a profile, or a managed browser: same command, same answer */
 async function sendTo(r, cmd, timeoutMs) {
   if (r.conn) return send(r.conn, cmd, timeoutMs);
-  try { return { ok: true, result: await managed.dispatch(r.managed, cmd) }; }
+  try {
+    if (r.direct) return { ok: true, result: await direct.dispatch(r.direct, cmd) };
+    return { ok: true, result: await managed.dispatch(r.managed, cmd) };
+  }
   catch (e) { return { ok: false, error: String(e && e.message || e) }; }
 }
 
@@ -567,6 +592,15 @@ function allProfiles() {
     if (mine) { mine.chrome = cp.dir; continue; }
     rows.push({ profile: cp.name, id: cp.dir, chrome: cp.dir, connected: false, sessions: [] });
   }
+  if (useDirect()) {
+    const st = direct.status();
+    for (const row of rows) {
+      if (!row.chrome) continue;
+      row.direct = true;
+      row.open = st.profiles.includes(row.chrome);
+      row.sessions = (row.sessions || []).concat(st.sessions.filter((x) => x.profile === row.chrome).map((x) => x.session));
+    }
+  }
   for (const m of managed.list()) rows.push(m);
   return rows;
 }
@@ -581,13 +615,20 @@ async function sessionsEverywhere(cmd, timeoutMs) {
     if (r.ok && Array.isArray(r.result)) for (const s of r.result) out.push(Object.assign({ profile: label(c) }, s));
     else if (!r.ok) errors.push(label(c) + ': ' + r.error);
   }
+  if (direct.status().connected) {
+    try {
+      for (const s of await direct.dispatch(null, Object.assign({}, cmd, { op: 'sessions' }))) {
+        out.push(s);
+      }
+    } catch (e) { errors.push('chrome: ' + e.message); }
+  }
   for (const name of managed.live.keys()) {
     try {
       for (const s of await managed.dispatch(name, cmd)) out.push(Object.assign({ profile: name, managed: true }, s));
     } catch (e) { errors.push(name + ': ' + e.message); }
   }
   if (!out.length && errors.length) return { ok: false, error: errors.join('; ') };
-  if (!out.length && !all.length && !managed.live.size) return { ok: false, error: NOT_CONNECTED };
+  if (!out.length && !all.length && !managed.live.size && !direct.status().connected) return { ok: false, error: NOT_CONNECTED };
   return { ok: true, result: out };
 }
 
@@ -601,6 +642,12 @@ async function hubOp(cmd) {
       if (!cp) return { ok: false, error: 'no Chrome profile named ' + cmd.name + ' (`beam chrome` lists them)' };
       openProfile(cp.dir, cmd.url);
       return { ok: true, result: { opened: cp.name, dir: cp.dir } };
+    }
+    if (cmd.op === 'direct') {
+      const a = cmd.action || 'status';
+      if (a === 'connect') await direct.browser();
+      if (a === 'disconnect') direct.disconnect();
+      return { ok: true, result: Object.assign(direct.status(), { enabled: config().direct !== false }) };
     }
     if (cmd.op === 'managed') {
       const a = cmd.action || 'list';
@@ -640,10 +687,11 @@ async function dispatchInner(cmd, ev) {
   const own = await hubOp(cmd);
   if (own) return own;
   const explicit = cmd.profile != null && cmd.profile !== '' && cmd.profile !== true;
-  if (cmd.op === 'sessions' && !explicit && live().length + managed.live.size > 1) return sessionsEverywhere(cmd, timeoutMs);
+  const sources = live().length + managed.live.size + (direct.status().connected ? 1 : 0);
+  if (cmd.op === 'sessions' && !explicit && sources > 1) return sessionsEverywhere(cmd, timeoutMs);
   const r = await route(cmd);
-  if (!r.conn && !r.managed) return { ok: false, error: r.error };
-  if (ev) ev.profile = r.conn ? label(r.conn) : r.managed;
+  if (!r.conn && !r.managed && !r.direct) return { ok: false, error: r.error };
+  if (ev) ev.profile = routeLabel(r);
   if (cmd.op === 'login') return login(r, cmd, timeoutMs);
   const held = await guard(r, cmd, ev);
   if (held) return held;
@@ -662,6 +710,12 @@ function json(res, code, obj) {
 }
 
 const server = http.createServer((req, res) => {
+  /* the page direct mode opens in a profile to learn which context it is:
+     no data, nothing to authorize */
+  if (req.method === 'GET' && /^\/beam-mark\/[0-9a-f]{16}$/.test(req.url)) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    return res.end('<!doctype html><title>Beam</title><p style="font:14px -apple-system,sans-serif;color:#888">Beam…</p>');
+  }
   if (!authorized(req)) return json(res, 401, { ok: false, error: 'unauthorized' });
 
   if (req.url === '/health') {
@@ -678,6 +732,7 @@ const server = http.createServer((req, res) => {
       profiles: allProfiles(),
       approvals: [...approvals.values()].map((a) => ({ id: a.id, t: a.t, session: a.session, profile: a.profile, op: a.op, label: a.label, what: a.what })),
       events: events.slice(-300),
+      direct: Object.assign(direct.status(), { enabled: config().direct !== false }),
       config: config()
     });
   }

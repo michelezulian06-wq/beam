@@ -24,6 +24,7 @@ const NAME_RE = /^[A-Za-z0-9._-]{1,40}$/;
 const IDLE_MS = Number(process.env.BEAM_MANAGED_IDLE_MS || 10 * 60 * 1000);
 const LOAD_MS = 20000;
 const READ_OPS = ['info', 'snap', 'outline', 'fields', 'text', 'html'];
+const WRITE_OPS = ['click', 'hover', 'fill', 'set', 'select', 'check', 'press', 'upload', 'drag', 'drop', 'do'];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const src = (f) => fs.readFileSync(path.join(EXT, f), 'utf8');
@@ -247,6 +248,11 @@ class Managed {
     s.sid = sessionId;
     s.dialog = null;
     await b.call('Page.enable', {}, sessionId);
+    /* a navigation that follows one of our commands is ours: the tab guard
+       moves its bookmark; one that comes later is the person's */
+    const ours = (url) => { if (Date.now() - (s.lastCmd || 0) < 10000) s.curUrl = url; };
+    b.on('Page.frameNavigated', (p) => { if (!p.frame.parentId) ours(p.frame.url + (p.frame.urlFragment || '')); }, sessionId);
+    b.on('Page.navigatedWithinDocument', (p) => ours(p.url), sessionId);
     try {
       /* a headless Chrome says so in its user agent; sites treat that as a bot */
       const { userAgent } = await b.call('Browser.getVersion', {});
@@ -490,6 +496,63 @@ class Managed {
     return Object.assign({ dataUrl, bytes: dataUrl.length }, extra);
   }
 
+  /* ------------------------------------------------------ tab guard */
+
+  /* A tab can be used by the person between two commands. Before writing,
+     the url must still be the one the last command left; if it is not,
+     stop (--force goes on anyway), as the extension does. */
+  async guardUrl(b, s, cmd) {
+    if (cmd.force || !s.curUrl || WRITE_OPS.indexOf(cmd.op) < 0) return;
+    if (cmd.op === 'do' && !(cmd.steps || []).some((x) => WRITE_OPS.indexOf(x.op) >= 0)) return;
+    let url;
+    try { url = (await b.call('Target.getTargetInfo', { targetId: s.targetId })).targetInfo.url; } catch (e) { return; }
+    if (url === s.curUrl) return;
+    throw new Error('the tab was changed from outside: it is now ' + url + ' instead of ' + s.curUrl +
+      '. `beam nav <url>` to go back, or repeat with --force if that is what you want.');
+  }
+
+  async remember(b, s) {
+    try { s.curUrl = (await b.call('Target.getTargetInfo', { targetId: s.targetId })).targetInfo.url; } catch (e) {}
+  }
+
+  /* ------------------------------------------------------- network */
+
+  /* The requests of the session's tab: method, url, type, status, time.
+     No bodies, no headers. The first `beam network` turns it on. */
+  async network(b, s, cmd) {
+    if (!s.net) {
+      await b.call('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, s.sid);
+      s.net = new Map();
+      const TYPES = { Document: 'main_frame', XHR: 'xmlhttprequest', Fetch: 'xmlhttprequest', Script: 'script',
+        Stylesheet: 'stylesheet', Image: 'image', Font: 'font', Media: 'media', Ping: 'ping', Other: 'other' };
+      b.on('Network.requestWillBeSent', (p) => {
+        s.net.set(p.requestId, { method: p.request.method, url: String(p.request.url).slice(0, 2000),
+          type: TYPES[p.type] || String(p.type || 'other').toLowerCase(), t: p.timestamp, status: null });
+        if (s.net.size > 500) s.net.delete(s.net.keys().next().value);
+      }, s.sid);
+      b.on('Network.responseReceived', (p) => {
+        const r = s.net.get(p.requestId);
+        if (r) { r.status = p.response.status; r.cache = !!p.response.fromDiskCache; r.mime = p.response.mimeType; }
+      }, s.sid);
+      b.on('Network.loadingFinished', (p) => { const r = s.net.get(p.requestId); if (r) r.ms = Math.round((p.timestamp - r.t) * 1000); }, s.sid);
+      b.on('Network.loadingFailed', (p) => { const r = s.net.get(p.requestId); if (r) { r.error = p.errorText; r.ms = Math.round((p.timestamp - r.t) * 1000); } }, s.sid);
+      return { count: 0, total: 0, tab: this.tabNo(b, s.targetId), requests: [],
+        note: 'network log on for this tab from now: act on the page, then `beam network` again' };
+    }
+    let rows = [...s.net.values()];
+    const total = rows.length;
+    const short = { xhr: 'xmlhttprequest', doc: 'main_frame', js: 'script', css: 'stylesheet', img: 'image' };
+    if (cmd.filter) rows = rows.filter((r) => r.url.includes(String(cmd.filter)));
+    if (cmd.type) { const want = String(cmd.type).split(',').map((x) => short[x] || x); rows = rows.filter((r) => want.includes(r.type)); }
+    if (cmd.method) rows = rows.filter((r) => r.method === String(cmd.method).toUpperCase());
+    if (cmd.failed) rows = rows.filter((r) => r.error || (r.status && r.status >= 400));
+    rows = rows.slice(-(Number(cmd.last) || 50));
+    const out = { count: rows.length, total, tab: this.tabNo(b, s.targetId),
+      requests: rows.map((r) => ({ method: r.method, url: r.url, type: r.type, status: r.status, ms: r.ms, cache: r.cache, error: r.error })) };
+    if (cmd.clear) { s.net.clear(); out.cleared = true; }
+    return out;
+  }
+
   /* -------------------------------------------------------- dispatch */
 
   async dispatch(name, cmd, files) {
@@ -498,7 +561,7 @@ class Managed {
     b.lastUsed = Date.now();
     const sname = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
     const s0 = b.sessions.get(sname);
-    if (s0) s0.lastUsed = Date.now();
+    if (s0) { s0.lastUsed = Date.now(); s0.lastCmd = Date.now(); }
 
     switch (cmd.op) {
       case 'ping':
@@ -507,12 +570,14 @@ class Managed {
       case 'open': {
         if (!cmd.url) throw new Error('missing url');
         const s = await this.tabFor(b, sname, cmd.url, { fresh: cmd.new === true, incognito: cmd.incognito === true ? true : undefined });
+        await this.remember(b, s);
         if (cmd.focus && b.visible) await b.call('Target.activateTarget', { targetId: s.targetId });
         return Object.assign(await this.info(b, s), { session: sname, managed: name, incognito: s.incognito });
       }
       case 'nav': {
         const s = await this.session(b, sname);
         await this.navigate(b, s, cmd.url);
+        await this.remember(b, s);
         return { url: (await this.info(b, s)).url };
       }
       case 'reload': {
@@ -589,8 +654,13 @@ class Managed {
       case 'downloads':
         return b.lastDownload || { download: null };
       case 'shot': return this.shot(b, await this.session(b, sname), cmd);
-      case 'click': return this.click(b, await this.session(b, sname), cmd);
-      case 'press': return this.press(b, await this.session(b, sname), cmd);
+      case 'click': case 'press': {
+        const s = await this.session(b, sname);
+        await this.guardUrl(b, s, cmd);
+        const out = cmd.op === 'click' ? await this.click(b, s, cmd) : await this.press(b, s, cmd);
+        await this.remember(b, s);
+        return out;
+      }
       case 'viewport': {
         const s = await this.session(b, sname);
         if (cmd.width != null) {
@@ -610,14 +680,17 @@ class Managed {
         return this.run(b, s, c, cmd.frame);
       }
       case 'network':
-        throw new Error('the network log is for the extension; in a managed profile use `beam downloads` or the page itself');
+        return this.network(b, await this.session(b, sname), cmd);
       default: {
         const s = await this.session(b, sname);
         if ((cmd.frame === 'all' || cmd.frame === true)) {
           if (READ_OPS.indexOf(cmd.op) < 0) throw new Error('--frame all is for reading only; to act, name one frame (beam frames)');
           return this.everyFrame(b, s, cmd);
         }
-        return this.run(b, s, cmd, cmd.frame);
+        await this.guardUrl(b, s, cmd);
+        const out = await this.run(b, s, cmd, cmd.frame);
+        await this.remember(b, s);
+        return out;
       }
     }
   }
@@ -742,4 +815,4 @@ function connect(url) {
   });
 }
 
-module.exports = { Managed };
+module.exports = { Managed, connect, dialogMsg };

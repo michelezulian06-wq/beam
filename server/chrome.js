@@ -47,6 +47,14 @@ function chromeProfiles() {
   } catch (e) { return []; }
 }
 
+/* the profile Chrome opened last (its own idea of "the default") */
+function lastUsedProfile() {
+  try {
+    const ls = JSON.parse(fs.readFileSync(path.join(userDataDir(), 'Local State'), 'utf8'));
+    return (ls.profile && ls.profile.last_used) || 'Default';
+  } catch (e) { return 'Default'; }
+}
+
 /* A Beam profile name (or a Chrome directory) to the Chrome profile to open. */
 function resolveProfile(want, config) {
   const w = String(want || '').trim().replace(/^#/, '');
@@ -79,4 +87,4 @@ function openProfile(dir, url) {
   child.unref();
 }
 
-module.exports = { chromeProfiles, resolveProfile, openProfile, chromeBinary, userDataDir };
+module.exports = { lastUsedProfile, chromeProfiles, resolveProfile, openProfile, chromeBinary, userDataDir };

@@ -28,10 +28,13 @@ struct BeamProfile: Decodable, Identifiable, Hashable {
     var note: String?
     var chrome: String?
     var connected: Bool?
+    var direct: Bool?
+    var open: Bool?
 
     var name: String { (profile?.isEmpty == false ? profile! : label) ?? id }
     var isManaged: Bool { managed == true }
-    var isConnected: Bool { !isManaged && connected != false }
+    var isDirect: Bool { direct == true }
+    var isConnected: Bool { !isManaged && !isDirect && connected != false }
 }
 
 struct Approval: Decodable, Identifiable, Hashable {
@@ -61,6 +64,15 @@ struct HubEvent: Decodable, Identifiable, Hashable {
     var date: Date { Date(timeIntervalSince1970: t / 1000) }
 }
 
+struct DirectState: Decodable {
+    var available: Bool
+    var connected: Bool
+    var waiting: Bool
+    var profiles: [String]
+    var error: String?
+    var enabled: Bool?
+}
+
 struct HubState: Decodable {
     var version: String
     var pid: Int
@@ -69,6 +81,7 @@ struct HubState: Decodable {
     var profiles: [BeamProfile]
     var approvals: [Approval]
     var events: [HubEvent]
+    var direct: DirectState?
 }
 
 struct SessionRow: Decodable, Identifiable, Hashable {
@@ -242,6 +255,8 @@ final class Store: ObservableObject {
     @Published var autoLaunch = true
     @Published var profileMap: [String: String] = [:]
     @Published var nodePath = ""
+    @Published var directOn = true
+    @Published var defaultProfile = ""
 
     private var notified = Set<Int>()
     private var started = false
@@ -249,7 +264,9 @@ final class Store: ObservableObject {
 
     var approvals: [Approval] { state?.approvals ?? [] }
     var connectedProfiles: [BeamProfile] { (state?.profiles ?? []).filter { $0.isConnected } }
-    var otherChrome: [BeamProfile] { (state?.profiles ?? []).filter { !$0.isManaged && $0.connected == false } }
+    var otherChrome: [BeamProfile] { (state?.profiles ?? []).filter { !$0.isManaged && !$0.isDirect && $0.connected == false } }
+    var directProfiles: [BeamProfile] { (state?.profiles ?? []).filter { $0.isDirect } }
+    var direct: DirectState? { state?.direct }
     var managedProfiles: [BeamProfile] { (state?.profiles ?? []).filter { $0.isManaged } }
     var versionMismatch: Bool {
         guard let s = state, let b = Paths.bundledVersion else { return false }
@@ -401,6 +418,17 @@ final class Store: ObservableObject {
         Task { await run("managed:" + name, body, ok: msg[action]) }
     }
 
+    func directConnect() {
+        Task { await run("direct", ["op": "direct", "action": "connect"], ok: "Collegato a Chrome") }
+    }
+
+    func openInspect() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString("chrome://inspect/#remote-debugging", forType: .string)
+        Shell.run("/usr/bin/open", ["-a", "/Applications/Google Chrome.app", "chrome://inspect/#remote-debugging"])
+        say("Indirizzo copiato: se Chrome non lo apre, incollalo nella barra")
+    }
+
     func endSession(_ s: SessionRow) {
         var body: [String: Any] = ["op": "end", "session": s.session]
         if let p = s.profile { body["profile"] = p }
@@ -446,6 +474,8 @@ final class Store: ObservableObject {
         autoLaunch = j["autoLaunch"] as? Bool ?? true
         profileMap = j["profileMap"] as? [String: String] ?? [:]
         nodePath = j["nodePath"] as? String ?? ""
+        directOn = j["direct"] as? Bool ?? true
+        defaultProfile = j["defaultProfile"] as? String ?? ""
     }
 
     private func readConfig() -> [String: Any] {
@@ -461,6 +491,8 @@ final class Store: ObservableObject {
         j["autoLaunch"] = autoLaunch
         j["profileMap"] = profileMap
         if nodePath.isEmpty { j.removeValue(forKey: "nodePath") } else { j["nodePath"] = nodePath }
+        j["direct"] = directOn
+        if defaultProfile.isEmpty { j.removeValue(forKey: "defaultProfile") } else { j["defaultProfile"] = defaultProfile }
         try? FileManager.default.createDirectory(at: Paths.beamHome, withIntermediateDirectories: true)
         if let d = try? JSONSerialization.data(withJSONObject: j, options: [.prettyPrinted, .sortedKeys]) {
             try? d.write(to: Paths.config)
@@ -777,7 +809,12 @@ struct OverviewView: View {
                 }
 
                 HStack(spacing: 12) {
-                    stat("Chrome collegati", "\(store.connectedProfiles.count)", "person.crop.circle.badge.checkmark", .green)
+                    if store.direct?.available == true && store.direct?.enabled != false {
+                        stat("Chrome diretto", store.direct?.connected == true ? "collegato" : store.direct?.waiting == true ? "Consenti?" : "pronto",
+                             "bolt.horizontal.circle", store.direct?.connected == true ? .green : .blue)
+                    } else {
+                        stat("Chrome collegati", "\(store.connectedProfiles.count)", "person.crop.circle.badge.checkmark", .green)
+                    }
                     stat("Gestiti attivi", "\(store.managedProfiles.filter { $0.state != "off" }.count)/\(store.managedProfiles.count)", "cpu", .blue)
                     stat("Sessioni", "\(store.sessions.count)", "macwindow", .purple)
                     stat("Chiedi prima di salvare", store.guardOn ? "acceso" : "spento", "hand.raised", store.guardOn ? .orange : .secondary)
@@ -820,6 +857,28 @@ struct ProfilesView: View {
     var body: some View {
         Form {
             SwiftUI.Section {
+                DirectStatusRow()
+                ForEach(store.directProfiles) { p in
+                    HStack {
+                        Dot(color: p.open == true ? .green : .secondary.opacity(0.5))
+                        VStack(alignment: .leading) {
+                            Text(p.name).fontWeight(.medium)
+                            Text(directLine(p)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Apri in Chrome") { store.openChrome(p.chrome ?? p.name) }
+                    }
+                }
+            } header: {
+                Text("Il tuo Chrome, diretto")
+            } footer: {
+                Text("Beam lavora nel tuo Chrome, su tutti i profili, senza estensione: clic e tasti veri, dialog, screenshot, registro di rete. Claude sceglie il profilo con `--profile <nome>`; se è chiuso, Beam lo apre.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            .opacity(store.directProfiles.isEmpty && store.direct?.available != true ? 0.9 : 1)
+
+            if !store.connectedProfiles.isEmpty || !store.otherChrome.isEmpty {
+            SwiftUI.Section {
                 if store.connectedProfiles.isEmpty && store.otherChrome.isEmpty {
                     Text("Nessun profilo Chrome trovato.").foregroundStyle(.secondary)
                 }
@@ -850,10 +909,11 @@ struct ProfilesView: View {
                     }
                 }
             } header: {
-                Text("I tuoi profili Chrome")
+                Text("Con l'estensione")
             } footer: {
-                Text("Con `--profile <nome>` Beam apre da solo Chrome sul profilo giusto, se non è già aperto. Il nome è quello del pannello Beam o del profilo Chrome (vedi Impostazioni → Abbinamenti).")
+                Text("Profili guidati dall'estensione Beam. Con il collegamento diretto attivo non serve più.")
                     .font(.caption).foregroundStyle(.secondary)
+            }
             }
 
             SwiftUI.Section {
@@ -920,6 +980,62 @@ struct ProfilesView: View {
                 deleting = nil
             }
         } message: { Text("Cookie e accessi di questo profilo vengono cancellati.") }
+    }
+}
+
+func directLine(_ p: BeamProfile) -> String {
+    var parts: [String] = ["Chrome \"" + (p.chrome ?? p.id) + "\""]
+    if p.open == true { parts.append("aperto") }
+    if let v = p.version { parts.append("estensione v" + v + " (non più necessaria)") }
+    let ss: [String] = p.sessions ?? []
+    if !ss.isEmpty { parts.append("sessioni: " + ss.joined(separator: ", ")) }
+    return parts.joined(separator: " · ")
+}
+
+struct DirectStatusRow: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        let d = store.direct
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon(d)).foregroundStyle(color(d)).font(.title3)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title(d)).fontWeight(.semibold)
+                Text(detail(d)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+            if d?.available != true {
+                Button("Apri chrome://inspect") { store.openInspect() }
+            } else if d?.connected != true && d?.waiting != true {
+                Button("Collega ora") { store.directConnect() }.disabled(store.busy.contains("direct"))
+            }
+        }
+        .padding(.vertical, 4)
+    }
+    func icon(_ d: DirectState?) -> String {
+        guard let d, d.enabled != false else { return "bolt.slash" }
+        if d.connected { return "bolt.horizontal.circle.fill" }
+        if d.waiting { return "hand.tap" }
+        return d.available ? "bolt.horizontal.circle" : "exclamationmark.triangle"
+    }
+    func color(_ d: DirectState?) -> Color {
+        guard let d, d.enabled != false else { return .secondary }
+        if d.connected { return .green }
+        if d.waiting { return .orange }
+        return d.available ? .blue : .orange
+    }
+    func title(_ d: DirectState?) -> String {
+        guard let d else { return "Collegamento diretto: hub non pronto" }
+        if d.enabled == false { return "Collegamento diretto spento (Impostazioni)" }
+        if d.connected { return "Collegato al tuo Chrome" }
+        if d.waiting { return "Chrome chiede il permesso: clicca «Consenti»" }
+        return d.available ? "Pronto: si collega al primo comando" : "Da attivare in Chrome (una volta)"
+    }
+    func detail(_ d: DirectState?) -> String {
+        guard let d else { return "" }
+        if let e = d.error, !d.connected { return e }
+        if d.connected { return d.profiles.isEmpty ? "Nessun profilo usato ancora." : "Profili in uso: " + d.profiles.joined(separator: ", ") }
+        if d.available { return "Chrome chiederà «Consenti» una volta, poi resta collegato finché Chrome o l'hub non si riavviano." }
+        return "Apri chrome://inspect/#remote-debugging in Chrome e attiva il debug remoto. Finché è spento, Beam usa l'estensione dove c'è."
     }
 }
 
@@ -1051,6 +1167,19 @@ struct SettingsView: View {
             }
 
             SwiftUI.Section {
+                Toggle("Usa il mio Chrome direttamente (senza estensione)", isOn: $store.directOn)
+                    .onChange(of: store.directOn) { _, _ in store.saveConfig() }
+                Picker("Profilo quando Claude non ne indica uno", selection: $store.defaultProfile) {
+                    Text("l'ultimo usato in Chrome").tag("")
+                    ForEach(store.chromeProfiles) { Text($0.name).tag($0.dir) }
+                }
+                .onChange(of: store.defaultProfile) { _, _ in store.saveConfig() }
+            } header: { Text("Collegamento diretto") } footer: {
+                Text("Richiede il debug remoto attivo in chrome://inspect/#remote-debugging. Chrome mostra la barra «controllato da software di test» mentre Beam è collegato.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
+            SwiftUI.Section {
                 Toggle("Apri Chrome da solo sul profilo richiesto", isOn: $store.autoLaunch)
                     .onChange(of: store.autoLaunch) { _, _ in store.saveConfig() }
                 ForEach(store.profileMap.keys.sorted(), id: \.self) { k in
@@ -1124,6 +1253,13 @@ struct MenuPanel: View {
             }
             ForEach(store.approvals) { ApprovalCard(a: $0, compact: true) }
             VStack(alignment: .leading, spacing: 4) {
+                if let d = store.direct, d.available, d.enabled != false {
+                    HStack {
+                        Dot(color: d.connected ? .green : d.waiting ? .orange : .blue)
+                        Text(d.connected ? "Chrome diretto: collegato" : d.waiting ? "Chrome: clicca «Consenti»" : "Chrome diretto: pronto")
+                        Spacer()
+                    }
+                }
                 ForEach(store.connectedProfiles) { p in
                     HStack { Dot(color: .green); Text(p.name); Spacer(); Text("\((p.sessions ?? []).count) sess.").foregroundStyle(.secondary) }
                 }

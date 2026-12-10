@@ -104,8 +104,10 @@ const HELP = `beam — drive Chrome as text
           BEAM_SESSION=<nome>   named window; unset follows the Claude/Cursor chat, else "default"
           BEAM_PROFILE=<name>   Chrome profile, by the name given in its Beam panel (or its #id)
   profiles, logins, dialogs
-    beam profiles                       connected profiles, managed ones, and the Chrome profiles
-                                        that --profile <name> opens by itself
+    beam profiles                       your Chrome profiles (direct mode, or with the extension),
+                                        managed ones; --profile <name> opens one by itself
+    beam direct [connect|disconnect]    direct mode: your own Chrome over DevTools, every profile,
+                                        no extension (turn on chrome://inspect/#remote-debugging once)
     beam chrome [<name> [url]]          list the Chrome profiles of this Mac, or open one
     beam managed                        managed profiles: Chrome driven by Beam itself, headless,
                                         real clicks and keys, no extension
@@ -244,6 +246,7 @@ function build() {
       break;
     case 'chrome': cmd.name = positional[0]; cmd.url = positional[1]; break;
     case 'dialog': cmd.action = positional[0] || 'accept'; break;
+    case 'direct': cmd.action = positional[0] || 'status'; break;
     case 'upload':
       cmd.target = positional[0];
       if (isUrl(positional[1])) cmd.url = positional[1];
@@ -327,12 +330,18 @@ function render(op, r) {
   }
   if (op === 'profiles') {
     if (!r.length) return 'no Chrome profile connected: open Chrome and check that Beam is enabled there';
-    const conn = r.filter((p) => !p.managed && p.connected !== false);
+    const dir = r.filter((p) => p.direct);
+    const conn = r.filter((p) => !p.managed && !p.direct && p.connected !== false);
     const mng = r.filter((p) => p.managed);
-    const off = r.filter((p) => p.connected === false);
+    const off = r.filter((p) => !p.direct && p.connected === false);
     const out = conn.map((p) => `${p.default ? '*' : ' '} ${p.profile || '(unnamed)'}  #${p.id}  ${p.version ? 'v' + p.version : ''}` +
       (p.chrome ? `  (Chrome "${p.chrome}")` : '') + (p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : ''));
-    if (!conn.length) out.push('  no Chrome profile connected');
+    if (dir.length) {
+      out.unshift('your Chrome, direct (no extension needed; --profile <name>):',
+        ...dir.map((p) => `  ${p.profile}  (${p.chrome})${p.open ? ' · open' : ''}` +
+          (p.sessions && p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '')), '');
+    }
+    if (!conn.length && !dir.length) out.push('  no Chrome profile connected');
     if (mng.length) {
       out.push('', 'managed (driven by Beam, real input):');
       out.push(...mng.map((p) => `  ${p.profile}  ${p.state}${p.visible ? ' · visible' : ''}` +
@@ -343,7 +352,7 @@ function render(op, r) {
       out.push(...off.map((p) => `  ${p.profile}  (${p.chrome})`));
     }
     if (conn.some((p) => !p.profile)) out.push('', 'name a profile in its Beam panel (the toolbar icon), or pass its #id');
-    return out.join('\n');
+    return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
   }
   if (op === 'managed' && Array.isArray(r)) {
     if (!r.length) return 'no managed profiles: `beam managed new <name>` creates one';
@@ -372,7 +381,7 @@ function render(op, r) {
     return r.map((f) => `[${f.frame}]${f.injectable ? '' : ' (not injectable' + (f.error ? ': ' + f.error : '') + ')'} ${f.title || ''}\n     ${f.url}`).join('\n');
   }
   if (op === 'network') {
-    const head = `${r.count} of ${r.total} requests · tab ${r.tab}${r.cleared ? ' · cleared' : ''}`;
+    const head = `${r.count} of ${r.total} requests · tab ${r.tab}${r.cleared ? ' · cleared' : ''}` + (r.note ? '\n' + r.note : '');
     return [head, ''].concat(r.requests.map((q) => {
       const st = q.error ? '✗' : q.status == null ? '…' : String(q.status);
       const type = q.type === 'xmlhttprequest' ? 'xhr' : q.type === 'main_frame' ? 'doc' : q.type;

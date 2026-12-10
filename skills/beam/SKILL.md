@@ -11,7 +11,8 @@ CLI: `beam` (on the PATH: from the `beam-chrome` plugin, or linked into
 **inside the session they are already logged into**, with no credentials and no
 separate profile.
 
-The hub starts by itself on the first command. If the extension does not answer,
+The hub starts by itself on the first command. With direct mode on (see
+**Profiles, managed browsers, logins**) no extension is involved. If the extension does not answer,
 the error is `extension not connected`: ask the user to open the Beam panel from
 the Chrome toolbar icon (it shows `!` when disconnected) and press
 **Reconnect**. If Beam is not in Chrome at all, run `beam extension`: it copies
@@ -279,9 +280,20 @@ windows share one cookie jar.
 
 ## Profiles, managed browsers, logins
 
-`beam profiles` lists three kinds:
+`beam profiles` lists these kinds:
 
-- **connected** — the person's own Chrome profiles with Beam in them.
+- **your Chrome, direct** — when the person has turned on remote debugging in
+  `chrome://inspect/#remote-debugging` (the Beam app shows it), the hub drives
+  their own Chrome over DevTools: **every profile, no extension**, with their
+  logins. `beam open <url> --profile <name>` (the Chrome profile name, or the
+  alias set in the app); a profile that is closed gets opened. Clicks and keys
+  are real, dialogs and `beam network` work as below, and screenshots work on
+  a tab nobody is looking at. If a command says Chrome is asking to allow the
+  connection, tell the person to click **Consenti/Allow** in Chrome and retry.
+  `beam use <tab>` takes a tab they have open; `beam end` lets it go without
+  closing it.
+- **connected** — Chrome profiles with the Beam extension in them (used when
+  direct mode is off).
 - **managed** — Chrome instances Beam starts itself, each with its own
   cookies under `~/.beam/managed/<name>`, driven over DevTools with no
   extension. Clicks and keys there are **real input events** (`isTrusted`),
@@ -300,11 +312,11 @@ press **Done** in the Beam app (or `beam managed stop <name>`). If a command
 says the profile is open for login, wait for them. Do not create managed
 profiles unless asked; `beam managed new <name>` makes one.
 
-`beam press <Key> [<target>] --text "…"` in a managed profile clicks the
+`beam press <Key> [<target>] --text "…"` in direct mode or a managed profile clicks the
 target, types the text for real, then presses the key. Never use Backspace
 to fix a value: clear the field with `beam fill <target> ""` first.
 
-**Dialogs** (managed): an `alert` is accepted by itself. A `confirm` or
+**Dialogs** (direct and managed): an `alert` is accepted by itself. A `confirm` or
 `prompt` stops the page and the command says so: answer with
 `beam dialog accept` or `beam dialog dismiss` (`--text` for a prompt) — it is
 a decision like a save, so ask the person when it confirms a destructive action.
