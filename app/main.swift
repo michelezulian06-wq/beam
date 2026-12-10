@@ -227,6 +227,8 @@ final class Store: ObservableObject {
 
     @Published var state: HubState?
     @Published var hubDown = false
+    /// un hub acceso ma di una versione che non ha /state (es. la 1.8.0 del plugin)
+    @Published var oldHub: String?
     @Published var lastError: String?
     @Published var sessions: [SessionRow] = []
     @Published var chromeProfiles: [ChromeProfile] = []
@@ -277,16 +279,24 @@ final class Store: ObservableObject {
             let s = try await hub.state()
             state = s
             hubDown = false
+            oldHub = nil
             notifyApprovals(s.approvals)
         } catch {
-            hubDown = true
             state = nil
-            if !startingHub { Task { await ensureHub() } }
+            if let h = await hub.health() {
+                // risponde, ma non è l'hub di questa app
+                hubDown = false
+                oldHub = (h["version"] as? String) ?? "vecchio"
+            } else {
+                hubDown = true
+                oldHub = nil
+                if !startingHub { Task { await ensureHub() } }
+            }
         }
     }
 
     func pollSessions() async {
-        guard !hubDown else { sessions = []; return }
+        guard !hubDown, oldHub == nil else { sessions = []; return }
         if let r = try? await hub.cmd(["op": "sessions", "quiet": true], timeout: 8),
            let rows = hub.decode([SessionRow].self, r) {
             sessions = rows
@@ -296,7 +306,7 @@ final class Store: ObservableObject {
     }
 
     func pollChrome() async {
-        guard !hubDown else { return }
+        guard !hubDown, oldHub == nil else { return }
         if let r = try? await hub.cmd(["op": "chrome", "quiet": true], timeout: 5),
            let rows = hub.decode([ChromeProfile].self, r) {
             chromeProfiles = rows
@@ -321,9 +331,19 @@ final class Store: ObservableObject {
         Shell.run("/bin/zsh", ["-c", cmd])
         for _ in 0..<30 {
             try? await Task.sleep(nanoseconds: 150_000_000)
-            if await hub.health() != nil { lastError = nil; await poll(); return }
+            if await hub.health() != nil {
+                lastError = nil
+                await poll()
+                if oldHub == nil { await pollSessions(); await pollChrome() }
+                return
+            }
         }
         lastError = "L'hub non è partito (node: \(node))"
+    }
+
+    /// il pulsante: avvia l'hub se è spento, lo sostituisce se è uno vecchio
+    func startOrReplaceHub() async {
+        if await hub.health() != nil { await restartHub() } else { await startHub() }
     }
 
     func restartHub() async {
@@ -655,13 +675,17 @@ enum Section: String, CaseIterable, Identifiable {
 
 struct RootView: View {
     @EnvironmentObject var store: Store
-    @State private var section: Section = .overview
+    @State private var selection: Section? = .overview
+    private var section: Section { selection ?? .overview }
 
     var body: some View {
         NavigationSplitView {
-            List(Section.allCases, selection: $section) { s in
-                Label(s.rawValue, systemImage: s.icon).tag(s)
-                    .badge(s == .overview && !store.approvals.isEmpty ? store.approvals.count : 0)
+            List(selection: $selection) {
+                ForEach(Section.allCases) { s in
+                    Label(s.rawValue, systemImage: s.icon)
+                        .badge(s == .overview && !store.approvals.isEmpty ? store.approvals.count : 0)
+                        .tag(s)
+                }
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
             .safeAreaInset(edge: .bottom) { hubFooter.padding(10) }
@@ -691,8 +715,9 @@ struct RootView: View {
 
     var hubFooter: some View {
         HStack(spacing: 6) {
-            Dot(color: store.hubDown ? .red : (store.state?.connected == true || !store.managedProfiles.isEmpty ? .green : .yellow))
-            Text(store.hubDown ? "Hub spento" : "Hub v\(store.state?.version ?? "?")").font(.caption).foregroundStyle(.secondary)
+            Dot(color: store.hubDown ? .red : store.oldHub != nil ? .orange : (store.state?.connected == true || !store.managedProfiles.isEmpty ? .green : .yellow))
+            Text(store.hubDown ? "Hub spento" : store.oldHub.map { "Hub v\($0) (vecchio)" } ?? "Hub v\(store.state?.version ?? "?")")
+                .font(.caption).foregroundStyle(.secondary)
             Spacer()
         }
     }
@@ -722,7 +747,17 @@ struct OverviewView: View {
                             Image(systemName: "bolt.slash").foregroundStyle(.red)
                             Text("L'hub non risponde.")
                             Spacer()
-                            Button("Avvia hub") { Task { await store.startHub() } }
+                            Button("Avvia hub") { Task { await store.startOrReplaceHub() } }
+                        }.padding(4)
+                    }
+                } else if let old = store.oldHub {
+                    GroupBox {
+                        HStack {
+                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
+                            Text("È acceso l'hub v\(old) (quello del plugin). Il pannello, i profili gestiti e le conferme vogliono la v\(Paths.bundledVersion ?? "?") dell'app. Le estensioni Chrome si ricollegano da sole.")
+                            Spacer()
+                            Button("Usa la v\(Paths.bundledVersion ?? "?")") { Task { await store.restartHub() } }
+                                .buttonStyle(.borderedProminent)
                         }.padding(4)
                     }
                 } else if store.versionMismatch, let s = store.state {
@@ -1046,7 +1081,7 @@ struct SettingsView: View {
             }
 
             SwiftUI.Section("Hub") {
-                LabeledContent("Stato", value: store.hubDown ? "spento" : "acceso · v\(store.state?.version ?? "?") · pid \(store.state?.pid ?? 0) · porta \(store.state?.port ?? 0)")
+                LabeledContent("Stato", value: store.hubDown ? "spento" : store.oldHub != nil ? "acceso · v\(store.oldHub!) (vecchio, senza pannello)" : "acceso · v\(store.state?.version ?? "?") · pid \(store.state?.pid ?? 0) · porta \(store.state?.port ?? 0)")
                 LabeledContent("Versione nell'app", value: Paths.bundledVersion ?? "—")
                 HStack {
                     TextField("Percorso di node (vuoto = automatico)", text: $store.nodePath)
@@ -1055,7 +1090,7 @@ struct SettingsView: View {
                 }
                 HStack {
                     Spacer()
-                    Button("Riavvia hub") { Task { await store.restartHub() } }
+                    Button("Riavvia hub") { Task { await store.startOrReplaceHub() } }
                 }
             }
 
@@ -1083,8 +1118,9 @@ struct MenuPanel: View {
             HStack {
                 Text("Beam").font(.headline)
                 Spacer()
-                Dot(color: store.hubDown ? .red : .green)
-                Text(store.hubDown ? "hub spento" : "v\(store.state?.version ?? "?")").font(.caption).foregroundStyle(.secondary)
+                Dot(color: store.hubDown ? .red : store.oldHub != nil ? .orange : .green)
+                Text(store.hubDown ? "hub spento" : store.oldHub.map { "hub v\($0) vecchio" } ?? "v\(store.state?.version ?? "?")")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             ForEach(store.approvals) { ApprovalCard(a: $0, compact: true) }
             VStack(alignment: .leading, spacing: 4) {
