@@ -1305,12 +1305,14 @@ struct DiskAccessBanner: View {
                 Image(systemName: "externaldrive.badge.checkmark").font(.title3).foregroundStyle(BeamTheme.accent)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Dai a Beam l'Accesso completo al disco").font(.callout.weight(.semibold))
+                    /* niente fixedSize qui: in un HStack la misura a larghezza zero rende il testo alto chilometri */
                     Text("Claude lavora dalla tua cartella Inizio, come nel Terminale. Senza questo accesso macOS chiede il permesso cartella per cartella (Foto, Musica, Documenti…).")
-                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(3)
                 }
-                Spacer(minLength: 8)
-                Button("Apri Impostazioni") { DiskAccess.openSettings() }.controlSize(.small)
-                Button("Non ora") { later = true }.controlSize(.small).buttonStyle(.borderless)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+                Button("Apri Impostazioni") { DiskAccess.openSettings() }.controlSize(.small).fixedSize()
+                Button("Non ora") { later = true }.controlSize(.small).buttonStyle(.borderless).fixedSize()
             }
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(BeamTheme.accent.opacity(0.08)))
