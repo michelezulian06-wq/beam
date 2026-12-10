@@ -18,6 +18,7 @@ const os = require('os');
 const path = require('path');
 const { spawn } = require('child_process');
 const { chromeBinary } = require('./chrome');
+const kit = require('./pagekit');
 
 const EXT = path.join(__dirname, '..', 'extension');
 const NAME_RE = /^[A-Za-z0-9._-]{1,40}$/;
@@ -25,6 +26,9 @@ const IDLE_MS = Number(process.env.BEAM_MANAGED_IDLE_MS || 10 * 60 * 1000);
 const LOAD_MS = 20000;
 const READ_OPS = ['info', 'snap', 'outline', 'fields', 'text', 'html'];
 const WRITE_OPS = ['click', 'hover', 'fill', 'set', 'select', 'check', 'press', 'upload', 'drag', 'drop', 'do'];
+/* the actions that answer with what changed on the page (hover only reveals) */
+const DIFF_OPS = ['click', 'fill', 'set', 'select', 'check', 'press', 'upload', 'drag', 'drop', 'do'];
+const SETTLE_MS = 3000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const src = (f) => fs.readFileSync(path.join(EXT, f), 'utf8');
@@ -521,24 +525,231 @@ class Managed {
     try { s.curUrl = (await b.call('Target.getTargetInfo', { targetId: s.targetId })).targetInfo.url; } catch (e) {}
   }
 
+  /* ------------------------------------------------- page, isolated */
+
+  /* one expression in Beam's isolated world of the top frame */
+  async iso(b, s, expr) {
+    const list = await this.frames(b, s);
+    const { executionContextId } = await b.call('Page.createIsolatedWorld',
+      { frameId: list[0].id, worldName: 'beam', grantUniveralAccess: false }, s.sid);
+    return this.evaluate(b, s, expr, executionContextId);
+  }
+
+  async state(b, s) {
+    if (s.dialog) return null;
+    try {
+      return await Promise.race([this.iso(b, s, kit.STATE_JS), sleep(4000).then(() => null)]);
+    } catch (e) { return null; }
+  }
+
+  /* Runs an action and answers with what it changed: the state before, the
+     action, then the page left to settle (a navigation it started is waited
+     for; otherwise two equal reads 250 ms apart, at most SETTLE_MS). */
+  async withChanges(b, s, cmd, act) {
+    if (cmd.diff === false || cmd.dry || DIFF_OPS.indexOf(cmd.op) < 0 || (cmd.frame != null && cmd.frame !== 0 && cmd.frame !== '0')) return act();
+    const before = await this.state(b, s);
+    const netFrom = s.netSeq || 0;
+    let mainId = null;
+    try { mainId = (await this.frames(b, s))[0].id; } catch (e) {}
+    let navigating = false, loaded = false;
+    const off1 = b.on('Page.frameStartedLoading', (p) => { if (!mainId || p.frameId === mainId) navigating = true; }, s.sid);
+    const off2 = b.on('Page.loadEventFired', () => { loaded = true; }, s.sid);
+    let out;
+    try { out = await act(); }
+    catch (e) { off1(); off2(); throw e; }
+    try {
+      if (out && out.dialog) return out;
+      const t0 = Date.now();
+      await sleep(250);
+      if (navigating && !loaded) {
+        while (!loaded && Date.now() - t0 < LOAD_MS) await sleep(100);
+      }
+      let prev = await this.state(b, s), after = prev;
+      const t1 = Date.now();
+      while (Date.now() - t1 < SETTLE_MS) {
+        await sleep(250);
+        after = await this.state(b, s);
+        if (after && prev && JSON.stringify(after) === JSON.stringify(prev)) break;
+        prev = after;
+      }
+      const changes = kit.diffState(before, after);
+      if (changes && s.net) {
+        const reqs = [...s.net.values()].filter((r) => r.n > netFrom && (r.type === 'xmlhttprequest' || r.type === 'main_frame' ||
+          r.method !== 'GET' || r.error || (r.status && r.status >= 400)));
+        if (reqs.length) {
+          changes.requests = reqs.slice(-12).map((r) => ({ n: r.n, method: r.method, url: r.url.slice(0, 160), status: r.status, error: r.error }));
+          delete changes.nothing;
+        }
+      }
+      if (changes && out && typeof out === 'object' && !Array.isArray(out)) out.effect = changes;
+      else if (changes) out = { result: out, effect: changes };
+      return out;
+    } finally { off1(); off2(); }
+  }
+
+  /* ------------------------------------------------------- handoff */
+
+  /* the Continua / Annulla bar; it is put back after a navigation */
+  async banner(b, s, cmd) {
+    return this.iso(b, s, kit.bannerJs(cmd.text, cmd.remove === true));
+  }
+
+  /* ------------------------------------------------------- console */
+
+  /* console messages, uncaught errors and Chrome's own log lines (failed
+     loads, CSP, deprecations) of the session's tab. Off until the first
+     `beam console`; --reload clears it and reloads, to catch the page load. */
+  async console(b, s, cmd) {
+    if (!s.cons) {
+      s.cons = [];
+      const push = (e) => { s.cons.push(e); if (s.cons.length > 500) s.cons.shift(); };
+      const argText = (a) => a.type === 'string' ? a.value : a.value !== undefined ? JSON.stringify(a.value)
+        : a.description || a.type;
+      b.on('Runtime.consoleAPICalled', (p) => {
+        const f = p.stackTrace && p.stackTrace.callFrames && p.stackTrace.callFrames[0];
+        push({ t: Date.now(), level: p.type === 'warning' ? 'warn' : p.type === 'error' || p.type === 'assert' ? 'error' : p.type,
+          source: 'console', text: (p.args || []).map(argText).join(' ').slice(0, 800),
+          at: f ? f.url + ':' + (f.lineNumber + 1) : '' });
+      }, s.sid);
+      b.on('Runtime.exceptionThrown', (p) => {
+        const d = p.exceptionDetails || {};
+        push({ t: Date.now(), level: 'error', source: 'exception',
+          text: String((d.exception && d.exception.description) || d.text || 'error').split('\n').slice(0, 3).join(' | ').slice(0, 800),
+          at: d.url ? d.url + ':' + (d.lineNumber + 1) : '' });
+      }, s.sid);
+      b.on('Log.entryAdded', (p) => {
+        const e = p.entry || {};
+        push({ t: Date.now(), level: e.level === 'warning' ? 'warn' : e.level, source: e.source,
+          text: String(e.text || '').slice(0, 800), at: e.url ? e.url + (e.lineNumber != null ? ':' + (e.lineNumber + 1) : '') : '' });
+      }, s.sid);
+      await b.call('Runtime.enable', {}, s.sid);
+      await b.call('Log.enable', {}, s.sid);
+    }
+    if (cmd.reload) {
+      s.cons.length = 0;
+      const loaded = b.waitFor('Page.loadEventFired', s.sid, LOAD_MS);
+      await b.call('Page.reload', {}, s.sid);
+      await loaded;
+      await sleep(Number(cmd.wait) || 1500);
+    }
+    const rank = { error: 3, warn: 2, info: 1, log: 1 };
+    let rows = s.cons.slice();
+    const total = rows.length;
+    if (cmd.level) { const min = rank[String(cmd.level).replace(/^warning$/, 'warn')] || 0; rows = rows.filter((r) => (rank[r.level] || 0) >= min); }
+    if (cmd.filter) { const f = String(cmd.filter).toLowerCase(); rows = rows.filter((r) => (r.text + ' ' + r.at).toLowerCase().includes(f)); }
+    rows = rows.slice(-(Number(cmd.last) || 60));
+    const out = { count: rows.length, total, errors: s.cons.filter((r) => r.level === 'error').length,
+      warnings: s.cons.filter((r) => r.level === 'warn').length, messages: rows.map(({ t, ...r }) => r) };
+    if (cmd.clear) { s.cons.length = 0; out.cleared = true; }
+    return out;
+  }
+
+  /* ------------------------------------------------------- cookies */
+
+  /* the cookies the page's own url and its frames and requests get, and its
+     local/session storage. Never the whole profile's cookie jar. */
+  async cookies(b, s, cmd) {
+    const info = await this.info(b, s);
+    const urls = new Set([info.url]);
+    for (const f of await this.frames(b, s)) if (/^https?:/.test(f.url)) urls.add(f.url);
+    if (s.net) for (const r of s.net.values()) if (/^https?:/.test(r.url)) { try { urls.add(new URL(r.url).origin + '/'); } catch (e) {} }
+    const { cookies } = await b.call('Network.getCookies', { urls: [...urls].slice(0, 200) }, s.sid);
+    const host = (() => { try { return new URL(info.url).hostname; } catch (e) { return ''; } })();
+    let storage = null;
+    try { storage = await this.iso(b, s, kit.storageJs(cmd.values === true)); } catch (e) {}
+    return { url: info.url, cookies: kit.cookieRows(cookies, host, cmd.values === true), storage };
+  }
+
+  /* `beam cookies audit <url>`: a fresh Incognito window with no cookies,
+     the page loaded, what it sets and calls before any consent; then the
+     banner's accept clicked for real and what it adds. The window and its
+     cookie jar are thrown away at the end. */
+  async cookieAudit(b, cmd) {
+    if (!cmd.url) throw new Error('beam cookies audit <url>');
+    const wait = Number(cmd.wait) || 4000;
+    const { browserContextId: ctx } = await b.call('Target.createBrowserContext', { disposeOnDetach: false });
+    const { targetId } = await b.call('Target.createTarget', { url: 'about:blank', browserContextId: ctx, newWindow: true, background: true });
+    const t = { targetId, own: true, incognito: true, context: ctx, lastUsed: Date.now() };
+    const reqs = [];
+    try {
+      await this.attach(b, t);
+      await b.call('Network.enable', {}, t.sid);
+      b.on('Network.requestWillBeSent', (p) => { reqs.push({ url: String(p.request.url), phase: t.phase }); }, t.sid);
+      t.phase = 'before';
+      const loaded = b.waitFor('Page.loadEventFired', t.sid, LOAD_MS);
+      const nav = await b.call('Page.navigate', { url: cmd.url }, t.sid);
+      if (nav.errorText) { loaded.cancel(); throw new Error('navigation failed: ' + nav.errorText); }
+      try { await loaded; } catch (e) {}
+      await sleep(wait);
+      const snapshot = async () => {
+        const { cookies } = await b.call('Storage.getCookies', { browserContextId: ctx });
+        let storage = null;
+        try { storage = await this.iso(b, t, kit.storageJs(false)); } catch (e) {}
+        return { cookies, storage };
+      };
+      const host = new URL(cmd.url).hostname;
+      const mine = kit.site(host);
+      const before = await snapshot();
+      const out = { url: cmd.url, waited: wait };
+      const summarize = (list) => {
+        const third = [...new Set(list.map((r) => { try { return new URL(r.url).hostname; } catch (e) { return ''; } })
+          .filter((h) => h && /^https?:/.test('https://' + h) && kit.site(h) !== mine))].sort();
+        const consent = list.map((r) => kit.consentHit(r.url)).filter((x) => x && (x.gcs || /collect/.test(x.path)));
+        return { thirdPartyHosts: third, googleHits: consent.slice(0, 20) };
+      };
+      out.beforeConsent = Object.assign({
+        cookies: kit.cookieRows(before.cookies, host, false), storage: before.storage
+      }, summarize(reqs.filter((r) => r.phase === 'before')));
+      out.beforeConsent.trackers = out.beforeConsent.cookies.filter((c) => c.tracker).map((c) => c.name);
+      if (cmd.accept !== false) {
+        let target = cmd.accept && cmd.accept !== true ? String(cmd.accept) : null;
+        let found = null;
+        if (!target) {
+          found = await this.iso(b, t, kit.FIND_ACCEPT_JS);
+          if (found) target = 'css=' + found.sel;
+        }
+        if (!target) out.accept = { clicked: false, note: 'no consent banner button found: pass --accept <target>' };
+        else {
+          t.phase = 'after';
+          await this.click(b, t, { target });
+          out.accept = { clicked: true, target, text: found ? found.text : undefined };
+          await sleep(wait);
+          const after = await snapshot();
+          const key = (c) => c.name + '|' + c.domain;
+          const had = new Set(before.cookies.map(key));
+          const added = after.cookies.filter((c) => !had.has(key(c)));
+          out.afterConsent = Object.assign({ addedCookies: kit.cookieRows(added, host, false), storage: after.storage },
+            summarize(reqs.filter((r) => r.phase === 'after')));
+        }
+      }
+      return out;
+    } finally {
+      try { await b.call('Target.closeTarget', { targetId }); } catch (e) {}
+      try { await b.call('Target.disposeBrowserContext', { browserContextId: ctx }); } catch (e) {}
+    }
+  }
+
   /* ------------------------------------------------------- network */
 
   /* The requests of the session's tab: method, url, type, status, time.
      No bodies, no headers. The first `beam network` turns it on. */
   async network(b, s, cmd) {
     if (!s.net) {
-      await b.call('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, s.sid);
+      /* bodies stay in Chrome's buffer for `--body`, up to these sizes */
+      await b.call('Network.enable', { maxTotalBufferSize: 30e6, maxResourceBufferSize: 3e6, maxPostDataSize: 200000 }, s.sid);
       s.net = new Map();
+      s.netSeq = 0;
       const TYPES = { Document: 'main_frame', XHR: 'xmlhttprequest', Fetch: 'xmlhttprequest', Script: 'script',
         Stylesheet: 'stylesheet', Image: 'image', Font: 'font', Media: 'media', Ping: 'ping', Other: 'other' };
       b.on('Network.requestWillBeSent', (p) => {
-        s.net.set(p.requestId, { method: p.request.method, url: String(p.request.url).slice(0, 2000),
-          type: TYPES[p.type] || String(p.type || 'other').toLowerCase(), t: p.timestamp, status: null });
+        s.net.set(p.requestId, { n: ++s.netSeq, id: p.requestId, method: p.request.method, url: String(p.request.url).slice(0, 2000),
+          type: TYPES[p.type] || String(p.type || 'other').toLowerCase(), t: p.timestamp, status: null,
+          reqHeaders: p.request.headers, postData: p.request.postData, hasPost: !!p.request.hasPostData });
         if (s.net.size > 500) s.net.delete(s.net.keys().next().value);
       }, s.sid);
       b.on('Network.responseReceived', (p) => {
         const r = s.net.get(p.requestId);
-        if (r) { r.status = p.response.status; r.cache = !!p.response.fromDiskCache; r.mime = p.response.mimeType; }
+        if (r) { r.status = p.response.status; r.cache = !!p.response.fromDiskCache; r.mime = p.response.mimeType; r.resHeaders = p.response.headers; }
       }, s.sid);
       b.on('Network.loadingFinished', (p) => { const r = s.net.get(p.requestId); if (r) r.ms = Math.round((p.timestamp - r.t) * 1000); }, s.sid);
       b.on('Network.loadingFailed', (p) => { const r = s.net.get(p.requestId); if (r) { r.error = p.errorText; r.ms = Math.round((p.timestamp - r.t) * 1000); } }, s.sid);
@@ -552,11 +763,51 @@ class Managed {
     if (cmd.type) { const want = String(cmd.type).split(',').map((x) => short[x] || x); rows = rows.filter((r) => want.includes(r.type)); }
     if (cmd.method) rows = rows.filter((r) => r.method === String(cmd.method).toUpperCase());
     if (cmd.failed) rows = rows.filter((r) => r.error || (r.status && r.status >= 400));
+    if (cmd.body != null && cmd.body !== false) {
+      /* one request in full: --body <n>, or the last one the filters leave */
+      const want = cmd.body === true ? null : Number(String(cmd.body).replace(/^#/, ''));
+      const r = want ? [...s.net.values()].find((x) => x.n === want) : rows[rows.length - 1];
+      if (!r) throw new Error(want ? 'no request #' + want + ' in the log' : 'no request matches');
+      return this.requestDetail(b, s, r, cmd);
+    }
     rows = rows.slice(-(Number(cmd.last) || 50));
     const out = { count: rows.length, total, tab: this.tabNo(b, s.targetId),
-      requests: rows.map((r) => ({ method: r.method, url: r.url, type: r.type, status: r.status, ms: r.ms, cache: r.cache, error: r.error })) };
+      requests: rows.map((r) => ({ n: r.n, method: r.method, url: r.url, type: r.type, status: r.status, ms: r.ms, cache: r.cache, error: r.error })) };
     if (cmd.clear) { s.net.clear(); out.cleared = true; }
     return out;
+  }
+
+  /* a request with its headers, form data and response body. Cookies,
+     tokens and passwords are shown only as their length. */
+  async requestDetail(b, s, r, cmd) {
+    const SECRET_H = /^(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-wp-nonce)$/i;
+    const SECRET_K = /pass|pwd|secret|token|nonce|session|auth|key$|card|cvv|iban/i;
+    const heads = (h) => Object.fromEntries(Object.entries(h || {}).map(([k, v]) =>
+      [k, SECRET_H.test(k) && !cmd.secrets ? '<' + String(v).length + ' chars>' : String(v).slice(0, 300)]));
+    let post = r.postData;
+    if (post == null && r.hasPost) { try { post = (await b.call('Network.getRequestPostData', { requestId: r.id }, s.sid)).postData; } catch (e) {} }
+    let form = null;
+    const ct = String(Object.entries(r.reqHeaders || {}).find(([k]) => /^content-type$/i.test(k))?.[1] || '');
+    if (post != null && /x-www-form-urlencoded/.test(ct)) {
+      form = {};
+      for (const [k, v] of new URLSearchParams(post)) form[k] = SECRET_K.test(k) && !cmd.secrets ? '<' + v.length + ' chars>' : v.slice(0, 500);
+      post = undefined;
+    } else if (post != null) {
+      post = String(post);
+      if (!cmd.secrets) post = post.replace(/("?(?:[\w-]*(?:pass|pwd|secret|token|nonce)[\w-]*)"?\s*[:=]\s*"?)([^"&,}\s]+)/gi, (m, a, v) => a + '<' + v.length + ' chars>');
+      post = post.slice(0, 4000);
+    }
+    let body = null;
+    const max = Number(cmd.max) || 4000;
+    if (r.status != null && !r.error) {
+      try {
+        const g = await b.call('Network.getResponseBody', { requestId: r.id }, s.sid);
+        if (g.base64Encoded) body = '<binary, ' + Math.round(g.body.length * 0.75) + ' bytes>';
+        else body = g.body.length > max ? g.body.slice(0, max) + '\n… (' + g.body.length + ' characters, --max to see more)' : g.body;
+      } catch (e) { body = '<not available: ' + String(e.message || e).replace(/^Network\.getResponseBody: /, '') + '>'; }
+    }
+    return { request: { n: r.n, method: r.method, url: r.url, type: r.type, status: r.status, ms: r.ms, error: r.error, mime: r.mime,
+      requestHeaders: heads(r.reqHeaders), form, postData: post, responseHeaders: heads(r.resHeaders), body } };
   }
 
   /* -------------------------------------------------------- dispatch */
@@ -663,10 +914,24 @@ class Managed {
       case 'click': case 'press': {
         const s = await this.session(b, sname);
         await this.guardUrl(b, s, cmd);
-        const out = cmd.op === 'click' ? await this.click(b, s, cmd) : await this.press(b, s, cmd);
+        const out = await this.withChanges(b, s, cmd, () => (cmd.op === 'click' ? this.click(b, s, cmd) : this.press(b, s, cmd)));
         await this.remember(b, s);
         return out;
       }
+      case 'state': {
+        /* the compact state the action reports are made of */
+        const s = await this.session(b, sname);
+        const st = await this.iso(b, s, kit.STATE_JS);
+        if (!cmd.fields) delete st.fields;
+        return st;
+      }
+      case 'banner':
+        return this.banner(b, await this.session(b, sname), cmd);
+      case 'console':
+        return this.console(b, await this.session(b, sname), cmd);
+      case 'cookies':
+        if (cmd.action === 'audit') return this.cookieAudit(b, cmd);
+        return this.cookies(b, await this.session(b, sname), cmd);
       case 'viewport': {
         const s = await this.session(b, sname);
         if (cmd.width != null) {
@@ -683,7 +948,7 @@ class Managed {
         const c = Object.assign({}, cmd);
         if (cmd.op === 'upload' && !cmd.b64 && cmd.url) Object.assign(c, await download(cmd.url, cmd.name, cmd.mime));
         if (cmd.op === 'drop') c.files = (cmd.files || []).concat(await Promise.all((cmd.urls || []).map((u) => download(u))));
-        return this.run(b, s, c, cmd.frame);
+        return this.withChanges(b, s, cmd, () => this.run(b, s, c, cmd.frame));
       }
       case 'network':
         return this.network(b, await this.session(b, sname), cmd);
@@ -694,7 +959,7 @@ class Managed {
           return this.everyFrame(b, s, cmd);
         }
         await this.guardUrl(b, s, cmd);
-        const out = await this.run(b, s, cmd, cmd.frame);
+        const out = await this.withChanges(b, s, cmd, () => this.run(b, s, cmd, cmd.frame));
         await this.remember(b, s);
         return out;
       }

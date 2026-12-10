@@ -41,7 +41,11 @@ See **Visual pages**. The normal flow is:
    of these set shares `default`.
 2. `beam snap` (or `beam fields`) to read the page **once**
 3. act with `set` / `do`, which do everything in a single round trip
-4. re-read only what matters (`beam snap --sel ...`) to verify
+4. read the `→` lines the action printed (direct mode and managed profiles):
+   they already say what changed — new page, messages, invalid fields, values,
+   dialogs, the requests it made when the network log is on. Re-read
+   (`beam snap --sel ...`) only when those lines are not enough. `→ nothing
+   visible changed` after a click means it probably missed.
 
 `beam use <id>` is only for a tab the person already has open, and it does not
 bring that tab forward. `beam focus` does, and only when they ask. A command
@@ -114,6 +118,54 @@ window misses its initial load, so `beam reload` if that matters.
 The log is off until the person turns it on: if `network` answers `the network
 log is off`, ask them to open the Beam panel and press **Enable network log**
 (Chrome asks once). Do not work around it.
+
+In direct mode and managed profiles the network log also keeps headers and
+bodies: rows carry `#n`, and `beam network --body <n>` (or `--body` with the
+usual filters: the last match) shows one request in full — headers, form
+fields, body sent, response (cut at `--max`, 4000). Cookies, tokens, nonces
+and passwords appear only as their length; `--secrets` shows them, and only
+when the person asks. The log turns on with the first `beam network`.
+
+### Console, cookies, page state (direct mode and managed profiles)
+
+```
+beam console [filter] [--level error|warn] [--last N] [--clear]
+beam console --reload --level warn   # reload, then what the page load logged
+beam cookies [--values]              # cookies of this page (⚠ = known tracker), local/sessionStorage
+beam cookies audit <url>             # consent check, see below
+beam state                           # url, title, messages, invalid fields, dialogs, blockers
+```
+
+`console` shows `console.*` calls, uncaught exceptions and Chrome's own log
+(failed loads, CSP, deprecations). The first call turns it on for the tab;
+use `--reload` to catch what happens while the page loads (it reloads: fine
+on a page you are reading, ask first on a form half filled in).
+
+`beam cookies audit <url>` opens the url in a fresh Incognito window (no
+cookies, no login), waits (`--wait`, 4000 ms), records cookies, storage,
+third-party hosts and Google hits with their consent mode (`gcs=G100` =
+ad_storage and analytics_storage denied), clicks the banner's accept button
+for real (iubenda, Cookiebot, OneTrust, Complianz, CookieYes… or a button
+that says Accetta/Accept; `--accept <target>` to name it, `--no-accept` to
+stop before), then records what consent added. The window is thrown away.
+It loads the site twice at most: still one audit at a time on client sites.
+
+### When only the person can go on
+
+A captcha, a 2FA code, a login without saved credentials, a choice only they
+can make: the action's `⚠ captcha / login / 2fa on the page` line says so.
+
+```
+beam handoff "Risolvi il captcha, poi premi Continua" [--timeout 290]
+```
+
+The window comes forward with a bar on the page (**Continua** / **Annulla**),
+the Beam app shows the same card and a notification, and the command waits
+(at most 290 s) for the person. Give the Bash call a timeout above that. On
+Continua it answers with the url they left the page on: read it and go on.
+On Annulla stop and ask in the chat. On a timeout, ask in the chat before
+trying again. Use it instead of asking the person to do it in the chat and
+waiting for their reply, but say in the chat what you are waiting for.
 
 ## Acting
 

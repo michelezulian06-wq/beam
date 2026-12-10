@@ -45,6 +45,9 @@ struct Approval: Decodable, Identifiable, Hashable {
     var op: String
     var label: String
     var what: String?
+    var kind: String?          // "handoff": Beam waits for the person to do something in Chrome
+    var url: String?
+    var isHandoff: Bool { kind == "handoff" }
 }
 
 struct HubEvent: Decodable, Identifiable, Hashable {
@@ -455,9 +458,10 @@ final class Store: ObservableObject {
         for a in list where !notified.contains(a.id) {
             notified.insert(a.id)
             let c = UNMutableNotificationContent()
-            c.title = "Beam chiede conferma"
-            c.body = "Clic su «\(a.label)» · \(a.profile ?? "") · sessione \(a.session)"
-            c.categoryIdentifier = "APPROVAL"
+            c.title = a.isHandoff ? "Beam ha bisogno di te" : "Beam chiede conferma"
+            c.body = a.isHandoff ? "\(a.label) · poi premi Continua"
+                : "Clic su «\(a.label)» · \(a.profile ?? "") · sessione \(a.session)"
+            c.categoryIdentifier = a.isHandoff ? "HANDOFF" : "APPROVAL"
             c.userInfo = ["id": a.id]
             c.sound = .default
             UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "approval-\(a.id)", content: c, trigger: nil))
@@ -548,7 +552,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.delegate = self
         let yes = UNNotificationAction(identifier: "APPROVE", title: "Approva", options: [])
         let no = UNNotificationAction(identifier: "REFUSE", title: "Rifiuta", options: [.destructive])
-        center.setNotificationCategories([UNNotificationCategory(identifier: "APPROVAL", actions: [yes, no], intentIdentifiers: [])])
+        let go = UNNotificationAction(identifier: "APPROVE", title: "Continua", options: [])
+        let stop = UNNotificationAction(identifier: "REFUSE", title: "Annulla", options: [.destructive])
+        center.setNotificationCategories([
+            UNNotificationCategory(identifier: "APPROVAL", actions: [yes, no], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "HANDOFF", actions: [go, stop], intentIdentifiers: [])
+        ])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         Task { @MainActor in Store.shared.start() }
     }
@@ -635,15 +644,21 @@ struct ApprovalCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: "hand.raised.fill").foregroundStyle(.orange)
-                Text("Clic su «\(a.label)»").font(compact ? .callout.weight(.semibold) : .headline).lineLimit(2)
+                Image(systemName: a.isHandoff ? "person.fill.questionmark" : "hand.raised.fill").foregroundStyle(.orange)
+                Text(a.isHandoff ? "Tocca a te: \(a.label)" : "Clic su «\(a.label)»")
+                    .font(compact ? .callout.weight(.semibold) : .headline).lineLimit(3)
             }
-            Text("\(a.profile ?? "—") · sessione \(a.session)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text("\(a.profile ?? "—") · sessione \(a.session)\(a.url.map { " · " + $0 } ?? "")")
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             HStack {
-                Button { store.approve(a, true) } label: { Label("Approva", systemImage: "checkmark") }
+                Button { store.approve(a, true) } label: {
+                    Label(a.isHandoff ? "Continua" : "Approva", systemImage: a.isHandoff ? "arrow.right" : "checkmark")
+                }
                     .buttonStyle(.borderedProminent).tint(.green)
                     .keyboardShortcut(compact ? nil : .defaultAction)
-                Button(role: .destructive) { store.approve(a, false) } label: { Label("Rifiuta", systemImage: "xmark") }
+                Button(role: .destructive) { store.approve(a, false) } label: {
+                    Label(a.isHandoff ? "Annulla" : "Rifiuta", systemImage: "xmark")
+                }
                     .buttonStyle(.bordered)
             }
             .controlSize(compact ? .small : .regular)
@@ -804,7 +819,7 @@ struct OverviewView: View {
                 }
 
                 if !store.approvals.isEmpty {
-                    Text("Da approvare").font(.title3.weight(.semibold))
+                    Text("In attesa di te").font(.title3.weight(.semibold))
                     ForEach(store.approvals) { ApprovalCard(a: $0) }
                 }
 

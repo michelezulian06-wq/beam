@@ -218,6 +218,60 @@ async function guard(r, cmd, ev) {
     : 'not approved within ' + wait + ' s in the Beam app ("' + hit + '")' };
 }
 
+/* -------------------------------------------------------------- handoff */
+
+/* `beam handoff "<reason>"`: the session's window comes forward with a bar
+   in the page (Continua / Annulla), the Beam app shows the same card and a
+   notification, and the command waits for the person: a captcha, a 2FA
+   code, a login, a choice only they can make. The bar is put back after
+   every navigation; the first answer, from the page or the app, wins. */
+async function handoff(r, cmd, ev) {
+  const reason = String(cmd.reason || 'serve un tuo intervento in questa pagina').slice(0, 240);
+  /* the CLI's fetch gives up on an answer after 300 s */
+  const wait = Math.min(Number(cmd.wait) || Number(config().handoffTimeout) || 280, 290);
+  const base = { session: cmd.session, frame: cmd.frame };
+  const f = await sendTo(r, Object.assign({ op: 'focus' }, base), 15000);
+  if (!f.ok) return f;
+  if (f.result && f.result.focused === false) {
+    return { ok: false, error: 'this session runs headless: nobody can see it. ' + (f.result.note || '') };
+  }
+  const page = !r.conn;
+  const a = { id: ++apSeq, t: Date.now(), kind: 'handoff', session: cmd.session || 'default', profile: routeLabel(r),
+    op: 'handoff', label: reason, url: f.result && f.result.url, what: ev ? ev.what : '' };
+  if (ev) ev.status = 'waiting';
+  if (Date.now() - appSeen > 10000) {
+    /* no app to show the card: a system notification still calls the person */
+    execFile('/usr/bin/osascript', ['-e', 'display notification ' + JSON.stringify(reason + ' — poi premi Continua nella pagina') +
+      ' with title "Beam ha bisogno di te" sound name "Glass"'], () => {});
+  }
+  let poll = null;
+  const verdict = await new Promise((resolve) => {
+    a.resolve = resolve;
+    a.timer = setTimeout(() => resolve(null), wait * 1000);
+    approvals.set(a.id, a);
+    if (page) {
+      const tick = async () => {
+        if (!approvals.has(a.id)) return;
+        const x = await sendTo(r, Object.assign({ op: 'banner', text: reason }, base), 8000);
+        if (x.ok && x.result && x.result.clicked) return resolve(x.result.clicked === 'continue');
+        poll = setTimeout(tick, 1000);
+      };
+      tick();
+    }
+  });
+  approvals.delete(a.id);
+  clearTimeout(a.timer);
+  clearTimeout(poll);
+  if (page) await sendTo(r, Object.assign({ op: 'banner', remove: true }, base), 8000);
+  if (ev) ev.status = 'running';
+  const now = await sendTo(r, Object.assign({ op: 'info' }, base), 8000);
+  const where = now.ok && now.result ? { url: now.result.url, title: now.result.title } : {};
+  if (verdict === true) return { ok: true, result: Object.assign({ handoff: 'continued', reason }, where) };
+  return { ok: false, error: verdict === false
+    ? 'the person pressed Annulla ("' + reason + '"): stop here and ask them how to go on'
+    : 'no answer within ' + wait + ' s ("' + reason + '"): run `beam handoff` again, or ask the person in the chat' };
+}
+
 /* ---------------------------------------------------------------- login */
 
 /* Credentials live in the macOS Keychain, as generic passwords whose service
@@ -738,6 +792,12 @@ async function dispatchInner(cmd, ev) {
   if (!r.conn && !r.managed && !r.direct) return { ok: false, error: r.error };
   if (ev) ev.profile = routeLabel(r);
   if (cmd.op === 'login') return login(r, cmd, timeoutMs);
+  if (cmd.op === 'handoff') return handoff(r, cmd, ev);
+  /* what only the DevTools modes can do */
+  if (r.conn && (['console', 'cookies', 'banner', 'state'].includes(cmd.op) || (cmd.op === 'network' && cmd.body != null))) {
+    return { ok: false, error: '`beam ' + cmd.op + (cmd.body != null ? ' --body' : '') + '` needs direct mode (remote debugging on in ' +
+      'chrome://inspect/#remote-debugging) or a managed profile; this session runs through the extension' };
+  }
   const held = await guard(r, cmd, ev);
   if (held) return held;
   const out = await sendTo(r, cmd, timeoutMs);
@@ -775,7 +835,8 @@ const server = http.createServer((req, res) => {
     return json(res, 200, {
       ok: true, version: VERSION, pid: process.pid, port: PORT, connected: all.length > 0,
       profiles: allProfiles(),
-      approvals: [...approvals.values()].map((a) => ({ id: a.id, t: a.t, session: a.session, profile: a.profile, op: a.op, label: a.label, what: a.what })),
+      approvals: [...approvals.values()].map((a) => ({ id: a.id, t: a.t, session: a.session, profile: a.profile, op: a.op, label: a.label, what: a.what,
+        kind: a.kind, url: a.url })),
       events: events.slice(-300),
       direct: Object.assign(direct.status(), { enabled: config().direct !== false }),
       config: config()

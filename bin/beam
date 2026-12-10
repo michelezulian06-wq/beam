@@ -26,7 +26,8 @@ function token() {
 /* value-less flags: otherwise they would swallow the argument that follows
    (e.g. `beam set --dry '{...}'`) */
 const BOOL = new Set(['json', 'dry', 'hidden', 'raw', 'background', 'stop', 'all', 'force', 'focus', 'new', 'failed', 'clear',
-  'boxes', 'marks', 'png', 'hires', 'hook', 'incognito', 'submit', 'window']);
+  'boxes', 'marks', 'png', 'hires', 'hook', 'incognito', 'submit', 'window', 'no-diff', 'no-accept', 'reload', 'values',
+  'secrets']);
 
 const argv = process.argv.slice(2);
 const op = argv.shift();
@@ -58,6 +59,16 @@ const HELP = `beam — drive Chrome as text
     beam info | tabs | frames | sessions
     beam profiles                                   the Chrome profiles with Beam connected;
                                                     * is where commands go when none is named
+    beam state [--fields]                           url, title, messages, invalid fields, dialogs,
+                                                    login/captcha/2fa in the way
+    beam console [filter] [--level error|warn] [--reload] [--last N] [--clear]
+                                                    JS errors, console and Chrome log of the tab
+    beam cookies [--values]                         the page's cookies (⚠ = known tracker) and storage
+    beam cookies audit <url> [--accept TARGET | --no-accept] [--wait ms]
+                                                    fresh Incognito window: what is set and called
+                                                    before consent, then after the accept click
+    beam network --body [<n>] [filters]             one request in full: headers, form, response
+                                                    (cookies, tokens, passwords as lengths; --secrets)
     beam network [filter] [--type xhr,doc,js,css,img] [--method M] [--failed] [--last N] [--clear]
                                                     requests of the bound tab (no bodies);
                                                     turn it on in the Beam panel first
@@ -74,6 +85,9 @@ const HELP = `beam — drive Chrome as text
                                         session stays Incognito until \`beam end\`
                                         --profile <name>: in that Chrome profile; the session's
                                         later commands follow it until \`beam end\`
+    beam handoff "<what to do>" [--timeout s]
+                                        bring the window forward with a Continua / Annulla bar
+                                        and wait (max 290 s) for the person: captcha, 2FA, login
     beam end                            close this session's window and forget the session
                                         (the Claude Code plugin does it when a chat ends)
     beam focus                          bring the Beam window forward
@@ -107,6 +121,7 @@ const HELP = `beam — drive Chrome as text
   target: @12 (ref from snap) · @3:12 (ref inside frame 3) · css=.klass · text=Update
           label=Title · name=post_title · title=Heading Settings · xy=120,40 (viewport point)
   global: --tab <id>  --session <nome>  --profile <name>  --frame <id|all>  --json  --vlen <n>  --timeout <ms>
+          --no-diff (actions: skip the report of what changed on the page)
           BEAM_SESSION=<nome>   named window; unset follows the Claude/Cursor chat, else "default"
           BEAM_PROFILE=<name>   Chrome profile, by the name given in its Beam panel (or its #id)
   profiles, logins, dialogs
@@ -284,6 +299,17 @@ function build() {
     case 'network':
       if (positional[0] && !opts.filter) cmd.filter = positional[0];
       break;
+    case 'console':
+      if (positional[0] && !opts.filter) cmd.filter = positional[0];
+      break;
+    case 'handoff':
+      cmd.reason = positional.join(' ');
+      if (opts.timeout != null) { cmd.wait = Number(opts.timeout); delete cmd.timeout; }
+      break;
+    case 'cookies':
+      if (positional[0] === 'audit') { cmd.action = 'audit'; cmd.url = positional[1]; cmd.timeout = 120000; }
+      if (opts['no-accept']) cmd.accept = false;
+      break;
     case 'text': case 'html': case 'snap': case 'outline': case 'fields':
       if (positional[0] && !opts.sel) cmd.sel = positional[0];
       /* --grep filters here, so it reads the whole page unless --max says otherwise */
@@ -292,6 +318,8 @@ function build() {
       break;
   }
   if (cmd.newTab === 'false') cmd.newTab = false;
+  if (cmd['no-diff']) { cmd.diff = false; delete cmd['no-diff']; }
+  delete cmd['no-accept'];
   if (cmd.target) splitFrame(cmd, 'target');
   if (cmd.to) splitFrame(cmd, 'to');
   /* `text --from N` is an offset; on a drag, --from is a point */
@@ -415,16 +443,50 @@ function render(op, r) {
   if (op === 'frames') {
     return r.map((f) => `[${f.frame}]${f.injectable ? '' : ' (not injectable' + (f.error ? ': ' + f.error : '') + ')'} ${f.title || ''}\n     ${f.url}`).join('\n');
   }
+  if (op === 'network' && r.request) {
+    const q = r.request;
+    const kv = (o) => Object.entries(o || {}).map(([k, v]) => `  ${k}: ${v}`);
+    return [`#${q.n} ${q.method} ${q.url}`, `${q.error ? '✗ ' + q.error : q.status} · ${q.type}${q.mime ? ' · ' + q.mime : ''}${q.ms != null ? ' · ' + q.ms + 'ms' : ''}`,
+      '', 'request headers:', ...kv(q.requestHeaders)]
+      .concat(q.form ? ['', 'form:', ...kv(q.form)] : q.postData != null ? ['', 'body sent:', q.postData] : [])
+      .concat(q.responseHeaders && Object.keys(q.responseHeaders).length ? ['', 'response headers:', ...kv(q.responseHeaders)] : [])
+      .concat(q.body != null ? ['', 'response:', q.body] : []).join('\n');
+  }
   if (op === 'network') {
     const head = `${r.count} of ${r.total} requests · tab ${r.tab}${r.cleared ? ' · cleared' : ''}` + (r.note ? '\n' + r.note : '');
     return [head, ''].concat(r.requests.map((q) => {
       const st = q.error ? '✗' : q.status == null ? '…' : String(q.status);
       const type = q.type === 'xmlhttprequest' ? 'xhr' : q.type === 'main_frame' ? 'doc' : q.type;
       const ms = q.ms == null ? '' : q.ms + 'ms';
-      return `${st.padEnd(3)} ${q.method.padEnd(6)} ${type.padEnd(10)} ${ms.padStart(7)}${q.cache ? ' cache' : ''}  ${q.url}` +
+      return `${q.n != null ? ('#' + q.n).padEnd(5) : ''}${st.padEnd(3)} ${q.method.padEnd(6)} ${type.padEnd(10)} ${ms.padStart(7)}${q.cache ? ' cache' : ''}  ${q.url}` +
         (q.error ? `\n    ${q.error}` : '');
     })).join('\n').trimEnd();
   }
+  if (op === 'console') {
+    const head = `${r.count} of ${r.total} messages · ${r.errors} errors · ${r.warnings} warnings${r.cleared ? ' · cleared' : ''}`;
+    const sign = { error: '✗', warn: '!', info: 'i', log: '·', debug: '·', verbose: '·' };
+    return [head, ''].concat(r.messages.map((m) => `${sign[m.level] || '·'} [${m.source}] ${m.text}${m.at ? '\n    ' + m.at : ''}`))
+      .join('\n').trimEnd() + (r.total === 0 ? '\nlog on for this tab from now: act on the page, or `beam console --reload` to catch the page load' : '');
+  }
+  if (op === 'cookies' && r.beforeConsent) return renderAudit(r);
+  if (op === 'cookies') {
+    const lines = [`${r.cookies.length} cookies · ${r.url}`, ''].concat(r.cookies.map(cookieLine));
+    if (r.storage) {
+      for (const k of ['local', 'session']) {
+        if (r.storage[k] && r.storage[k].length) {
+          lines.push('', `${k}Storage (${r.storage.origin}):`);
+          lines.push(...r.storage[k].map((x) => `  ${x.key}  ${x.size} chars${x.value != null ? '  = ' + x.value : ''}`));
+        }
+      }
+    }
+    return lines.join('\n');
+  }
+  if (op === 'state') {
+    return [`${r.title}`, `${r.url}`].concat((r.msgs || []).map((m) => `message: ${m}`), (r.invalid || []).map((m) => `invalid: ${m}`),
+      (r.dialogs || []).map((m) => `dialog: ${m}`), (r.blockers || []).map((m) => `⚠ ${m} on the page`),
+      r.fields ? ['', JSON.stringify(r.fields, null, 2)] : []).join('\n');
+  }
+  if (op === 'handoff') return `the person pressed Continua · now ${r.url || ''}${r.title ? '\n' + r.title : ''}`;
   if (op === 'viewport') {
     const off = r.asked && (r.width !== r.asked.width || (r.asked.height != null && r.height !== r.asked.height));
     return `viewport ${r.width}×${r.height}` + (r.zoom !== 1 ? ` · zoom ${r.zoom}` : '') +
@@ -457,6 +519,57 @@ function render(op, r) {
     return `${r.filled} filled` + (r.errors.length ? '\n✗ ' + r.errors.join('\n✗ ') : '');
   }
   return JSON.stringify(r, null, 2);
+}
+
+function cookieLine(c) {
+  return `${c.tracker ? '⚠' : ' '} ${c.party}  ${c.name}  ${c.domain}  ${c.expires}  ${c.size}b${c.flags ? '  ' + c.flags : ''}` +
+    (c.value != null ? `  = ${c.value}` : '');
+}
+
+function renderAudit(r) {
+  const b = r.beforeConsent;
+  const out = [`cookie audit · ${r.url} · a fresh Incognito window, ${r.waited} ms per step`, '',
+    `BEFORE CONSENT: ${b.cookies.length} cookies` + (b.trackers.length ? ` · ⚠ trackers: ${b.trackers.join(', ')}` : ' · no known trackers')];
+  out.push(...b.cookies.map(cookieLine));
+  const st = (x) => x ? ['local', 'session'].filter((k) => x[k] && x[k].length).map((k) => `  ${k}Storage: ${x[k].map((y) => y.key).join(', ')}`) : [];
+  out.push(...st(b.storage));
+  out.push('', `third-party hosts called: ${b.thirdPartyHosts.length ? b.thirdPartyHosts.join(', ') : 'none'}`);
+  const g = (list) => list.map((h) => `  ${h.host}${h.path} ${h.tid}` + (h.gcs ? ` gcs=${h.gcs}` : '') +
+    (h.consent ? ` (ad_storage ${h.consent.ad_storage}, analytics_storage ${h.consent.analytics_storage})` : '') + (h.gcd ? ` gcd=${h.gcd}` : ''));
+  if (b.googleHits.length) out.push('Google hits:', ...g(b.googleHits));
+  if (r.accept) {
+    out.push('', r.accept.clicked ? `ACCEPT clicked: ${r.accept.text || r.accept.target}` : `ACCEPT: ${r.accept.note}`);
+  }
+  const a = r.afterConsent;
+  if (a) {
+    out.push(`AFTER CONSENT: ${a.addedCookies.length} cookies added`, ...a.addedCookies.map(cookieLine));
+    out.push(`third-party hosts called after: ${a.thirdPartyHosts.length ? a.thirdPartyHosts.join(', ') : 'none'}`);
+    if (a.googleHits.length) out.push('Google hits:', ...g(a.googleHits));
+  }
+  return out.join('\n');
+}
+
+/* what an action changed on the page (direct and managed modes) */
+function renderEffect(e) {
+  if (!e) return '';
+  if (e.nothing) return '→ nothing visible changed';
+  const out = [];
+  const q = (v) => JSON.stringify(v);
+  if (e.url) out.push(`→ page: ${e.url.to}`);
+  if (e.title && !e.url) out.push(`→ title: ${e.title.to}`);
+  else if (e.title) out.push(`  title: ${e.title.to}`);
+  for (const m of e.messages || []) out.push(`→ message: ${m}`);
+  for (const m of e.invalid || []) out.push(`→ invalid: ${m}`);
+  for (const d of e.dialogs || []) out.push(`→ dialog open: ${d}`);
+  for (const d of e.dialogsClosed || []) out.push(`→ dialog closed: ${d}`);
+  const f = e.fields || [];
+  for (const x of f.slice(0, 12)) out.push(`→ ${x.field}: ${q(x.from)} → ${q(x.to)}`);
+  if (f.length > 12) out.push(`→ … ${f.length - 12} more fields changed`);
+  if (e.newFields && e.newFields.length) out.push(`→ new fields: ${e.newFields.join(', ')}`);
+  if (e.messagesGone && e.messagesGone.length) out.push(`→ gone: ${e.messagesGone.join(' | ')}`);
+  for (const r of e.requests || []) out.push(`→ #${r.n} ${r.method} ${r.status == null ? (r.error || '…') : r.status} ${r.url}`);
+  if (e.blocked) out.push(`⚠ ${e.blocked.join(' + ')} on the page: if only the person can get past it, \`beam handoff "<what to do>"\``);
+  return out.join('\n');
 }
 
 /* ----------------------------------------------------------------- run */
@@ -547,5 +660,13 @@ After an update: beam extension && beam reloadext`);
     return;
   }
 
+  const effect = !opts.json && res.result && typeof res.result === 'object' ? res.result.effect : null;
+  if (effect) {
+    delete res.result.effect;
+    /* an action wrapped because it answered no object */
+    const inner = Object.keys(res.result).length === 1 && 'result' in res.result ? res.result.result : res.result;
+    console.log([render(op, inner), renderEffect(effect)].filter(Boolean).join('\n'));
+    return;
+  }
   console.log(render(op, res.result));
 })().catch((e) => { console.error(String(e && e.message || e)); process.exit(1); });
