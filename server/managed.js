@@ -31,7 +31,19 @@ const DIFF_OPS = ['click', 'fill', 'set', 'select', 'check', 'press', 'upload', 
 const SETTLE_MS = 3000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const src = (f) => fs.readFileSync(path.join(EXT, f), 'utf8');
+/* page sources, kept in memory; read again only when the file changes */
+const srcCache = new Map();
+const src = (f) => {
+  const file = path.join(EXT, f);
+  const m = fs.statSync(file).mtimeMs;
+  const c = srcCache.get(f);
+  if (c && c.m === m) return c.text;
+  const text = fs.readFileSync(file, 'utf8');
+  const v = /var VERSION = (\d+);/.exec(text);
+  srcCache.set(f, { m, text, version: v ? Number(v[1]) : null });
+  return text;
+};
+const srcVersion = (f) => { src(f); return srcCache.get(f).version; };
 
 /* key definitions for real key events: name -> [code, keyCode, text] */
 const KEYS = {
@@ -258,6 +270,18 @@ class Managed {
     b.on('Page.frameNavigated', (p) => { if (!p.frame.parentId) ours(p.frame.url + (p.frame.urlFragment || '')); }, sessionId);
     b.on('Page.navigatedWithinDocument', (p) => ours(p.url), sessionId);
     try {
+      /* requests in flight, so an action can wait for the page to go quiet
+         (no log and no bodies here: that is `beam network`) */
+      s.inflight = new Map();
+      const done = (p) => s.inflight.delete(p.requestId);
+      b.on('Network.requestWillBeSent', (p) => {
+        if (/^(data|blob|chrome-extension):/.test(p.request.url) || p.type === 'WebSocket' || p.type === 'EventSource') return;
+        s.inflight.set(p.requestId, Date.now());
+        if (s.inflight.size > 200) for (const [k, t] of s.inflight) if (Date.now() - t > 30000) s.inflight.delete(k);
+      }, sessionId);
+      b.on('Network.loadingFinished', done, sessionId);
+      b.on('Network.loadingFailed', done, sessionId);
+      await b.call('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }, sessionId);
       /* a headless Chrome says so in its user agent; sites treat that as a bot */
       const { userAgent } = await b.call('Browser.getVersion', {});
       if (/HeadlessChrome/.test(userAgent)) {
@@ -353,15 +377,26 @@ class Managed {
     if (!f) throw new Error('no frame ' + frameIndex + ' (beam frames lists them)');
     const { executionContextId } = await b.call('Page.createIsolatedWorld',
       { frameId: f.id, worldName: 'beam', grantUniveralAccess: false }, s.sid);
+    /* the main-world shim and the agent stay in the page between commands:
+       their sources travel only when this document does not have them yet */
     if (fi === 0) {
-      try { await this.evaluate(b, s, src('shim.js')); } catch (e) {}
+      try {
+        const want = srcVersion('shim.js');
+        const has = await this.evaluate(b, s, 'window.__beamShim === ' + JSON.stringify(want));
+        if (!has) await this.evaluate(b, s, src('shim.js'));
+      } catch (e) {}
     }
     const c = Object.assign({}, cmd);
     delete c.frame; delete c.session; delete c.id; delete c.timeout;
-    const g = await this.withDialog(b, s, this.evaluate(b, s, src('agent.js') + '\n;(async (c) => {' +
+    const call = '\n;(async (c) => {' +
+      'if (!window.__beam || window.__beam.version !== ' + JSON.stringify(srcVersion('agent.js')) + ') return { missing: true };' +
       'try { return { ok: true, r: await window.__beam.run(c) }; }' +
       'catch (e) { return { ok: false, e: String(e && e.message || e), partial: e && e.partial }; } })(' +
-      JSON.stringify(c) + ')', executionContextId));
+      JSON.stringify(c) + ')';
+    let g = await this.withDialog(b, s, this.evaluate(b, s, call, executionContextId));
+    if (!g.dialog && g.value && g.value.missing) {
+      g = await this.withDialog(b, s, this.evaluate(b, s, src('agent.js') + call, executionContextId));
+    }
     if (g.dialog) return { done: cmd.op, dialog: g.dialog, note: dialogMsg(g.dialog) };
     const out = g.value;
     if (!out) throw new Error('no answer from the page');
@@ -555,24 +590,19 @@ class Managed {
     const off1 = b.on('Page.frameStartedLoading', (p) => { if (!mainId || p.frameId === mainId) navigating = true; }, s.sid);
     const off2 = b.on('Page.loadEventFired', () => { loaded = true; }, s.sid);
     let out;
+    const t0 = Date.now();
     try { out = await act(); }
     catch (e) { off1(); off2(); throw e; }
     try {
       if (out && out.dialog) return out;
-      const t0 = Date.now();
-      await sleep(250);
-      if (navigating && !loaded) {
-        while (!loaded && Date.now() - t0 < LOAD_MS) await sleep(100);
+      const after = await this.settle(b, s, t0, () => navigating, () => loaded);
+      let changes = kit.diffState(before, after);
+      /* nothing yet: a toast or a re-render a moment later is common */
+      if (changes && changes.nothing) {
+        await sleep(200);
+        const later = await this.state(b, s);
+        if (later) changes = kit.diffState(before, later);
       }
-      let prev = await this.state(b, s), after = prev;
-      const t1 = Date.now();
-      while (Date.now() - t1 < SETTLE_MS) {
-        await sleep(250);
-        after = await this.state(b, s);
-        if (after && prev && JSON.stringify(after) === JSON.stringify(prev)) break;
-        prev = after;
-      }
-      const changes = kit.diffState(before, after);
       if (changes && s.net) {
         const reqs = [...s.net.values()].filter((r) => r.n > netFrom && (r.type === 'xmlhttprequest' || r.type === 'main_frame' ||
           r.method !== 'GET' || r.error || (r.status && r.status >= 400)));
@@ -585,6 +615,30 @@ class Managed {
       else if (changes) out = { result: out, effect: changes };
       return out;
     } finally { off1(); off2(); }
+  }
+
+  /* After an action: a navigation it started is waited for (load event),
+     then the requests the action started must be over for QUIET_MS (those
+     older than BUSY_MS, like long polls, do not count), at most SETTLE_MS. */
+  async settle(b, s, t0, navigating, loaded) {
+    const QUIET_MS = 100, BUSY_MS = 2500, STEP = 25;
+    await sleep(STEP);
+    if (navigating() && !loaded()) {
+      while (!loaded() && Date.now() - t0 < LOAD_MS) await sleep(50);
+    }
+    const t1 = Date.now();
+    let quietAt = 0;
+    while (Date.now() - t1 < SETTLE_MS) {
+      const now = Date.now();
+      /* a navigation that starts late (a script that redirects) counts too */
+      if (navigating() && !loaded()) { quietAt = 0; if (now - t0 < LOAD_MS) { await sleep(50); continue; } }
+      const busy = s.inflight ? [...s.inflight.values()].some((t) => t >= t0 - 50 && now - t < BUSY_MS) : false;
+      if (busy) quietAt = 0;
+      else if (!quietAt) quietAt = now;
+      else if (now - quietAt >= QUIET_MS) break;
+      await sleep(STEP);
+    }
+    return this.state(b, s);
   }
 
   /* ------------------------------------------------------- handoff */
