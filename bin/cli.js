@@ -466,6 +466,7 @@ async function main(argvIn, io) {
               (p.aliases && p.aliases.length ? ` = ${p.aliases.join(', ')}` : '') +
               `  (${p.chrome})${p.open ? ' · open' : ''}` +
               (p.sites && p.sites.length ? `  sites: ${p.sites.join(', ')}` : '') +
+              (p.about ? `\n      use it for: ${p.about.replace(/\s+/g, ' ')}` : '') +
               (p.access === 'block' ? '  BLOCKED (the person does not want Beam here)' : p.access === 'ask' ? '  (asks the person first)' : '') +
               (p.guard === true ? '  (saves need approval)' : '') +
               (p.sessions && p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '')),
@@ -476,7 +477,8 @@ async function main(argvIn, io) {
           out.push('', 'managed (driven by Beam, real input):');
           out.push(...mng.map((p) => `  ${p.profile}  ${p.state}${p.visible ? ' · visible' : ''}` +
             (p.access === 'block' ? '  BLOCKED' : p.access === 'ask' ? '  (asks first)' : '') +
-            (p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '') + (p.note ? `  — ${p.note}` : '')));
+            (p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '') + (p.note ? `  — ${p.note}` : '') +
+            (p.about ? `\n      use it for: ${p.about.replace(/\s+/g, ' ')}` : '')));
         }
         if (off.length) {
           out.push('', 'not connected (--profile <name> opens Chrome on it):');

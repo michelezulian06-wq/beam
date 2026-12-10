@@ -268,6 +268,11 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   verdict = await permitCall({ tool_name: 'Edit', input: { file_path: '/Users/x/.zshrc', old_string: 'a', new_string: 'b' } });
   ok('with the app closed it is denied at once', verdict.behavior === 'deny' && /not open/.test(verdict.message), JSON.stringify(verdict));
 
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ profileNotes: { 'managed:t1': 'the test shop:  orders and invoices' } }));
+  r = await beam(['profiles']);
+  ok('a profile description shows in beam profiles', /use it for: the test shop: orders and invoices/.test(r.out), r.out);
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({}));
+
   r = await beam(['end']);
   ok('beam end closes the session', /session mt ended/.test(r.out), r.out);
 

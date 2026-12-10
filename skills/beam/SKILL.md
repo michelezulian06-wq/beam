@@ -330,7 +330,9 @@ the next `beam open` makes a new one. `beam end` closes it now.
 Chrome profiles: run `beam profiles` before the first `beam open` of a task.
 It marks the default profile with `*`, shows the other names a profile has
 (`= produzione`) and the sites routed to it (`sites: search.google.com`),
-all from `~/.beam/config.json` (`profileMap`, `defaultProfile`, `sites`).
+all from `~/.beam/config.json` (`profileMap`, `defaultProfile`, `sites`),
+and under a profile a `use it for:` line the person wrote (`profileNotes`):
+when the task fits one of those descriptions, that is the profile to use.
 - The person named one ("in my work profile"): pass `--profile <name>` on that
   `open`. If the name is not listed, ask them to open Chrome on that profile
   and name it in its Beam panel (the **profile** field): Beam cannot open a

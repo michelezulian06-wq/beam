@@ -36,7 +36,8 @@ Clicking around, opening menus, trying things and reading need no confirmation.
 If a call says "extension not connected", ask the user to open the Beam panel in Chrome.
 Before the first beam_open, run beam_command ["profiles"]: a profile marked * is the default and
 "sites:" lists the hosts routed to a profile, so then no question is needed; if it lists two or more
-profiles with neither, and the user named none, ask which one; later calls follow it.
+profiles with neither, and the user named none, pick by the "use it for:" line the person wrote
+under each profile; ask only if that does not settle it. Later calls follow it.
 Actions (click, fill, set, do, press, select, check) answer with "→" lines saying what changed on the
 page (new page, messages, invalid fields, values, requests): read them instead of snapping again.
 "⚠ captcha/login/2fa on the page" means only the user can go on: beam_handoff with what to do.

@@ -275,6 +275,16 @@ bash app/build.sh        # → /Applications/Beam.app
   by folder (Photos, Music, Documents…). A change the person asks for is
   already consented: Claude saves it without asking again. A notification and the Dock badge say when a chat has
   answered. Esc stops the answer, ⌘1…⌘9 switch chats, right click renames.
+  **Projects** group chats: a code folder, a Chrome profile, sites and notes
+  for Claude; a new chat in a project starts there. **Terminal bridge**:
+  continue here a conversation opened with `claude` in the Terminal, or open
+  a Beam chat in the Terminal (`claude --resume`, same folder, same Chrome
+  window); coming back, the messages written there show up in Beam. The answer
+  streams in as it is written; messages typed while Claude works are queued
+  (or sent now, interrupting); model and effort per chat; a context ring with
+  Compact (`/compact`). Each profile can have a description ("use it for…",
+  `profileNotes` in config.json): Claude reads it to pick the profile, also
+  from the Terminal in `beam profiles`.
   Chats survive a restart (`~/.beam/chats.json`). The sidebar
   shows which chat is working, waiting for you, or has answered. Also from
   the menu bar.

@@ -101,7 +101,8 @@ const useDirect = () => config().direct !== false && direct.available();
    { "guard": false, "approvalTimeout": 180, "autoLaunch": true,
      "profileMap": { "michele": "Profile 1" },
      "defaultProfile": "produzione",
-     "sites": { "search.google.com": "michele", "*.example.com": "work" } } */
+     "sites": { "search.google.com": "michele", "*.example.com": "work" },
+     "profileNotes": { "Profile 1": "account dell'agenzia: siti dei clienti" } } */
 let cfgCache = { mtime: 0, data: {} };
 function config() {
   const file = path.join(HOME, 'config.json');
@@ -872,6 +873,9 @@ function allProfiles() {
     if (acc[key] && acc[key] !== 'allow') row.access = acc[key];
     if (typeof pg[key] === 'boolean') row.guard = pg[key];
     if (row.managed) row.sites = Object.keys(cfg.sites || {}).filter((h) => String(cfg.sites[h]) === row.profile);
+    /* what the person wrote about the profile: when to use it */
+    const about = (cfg.profileNotes || {})[key];
+    if (about && String(about).trim()) row.about = String(about).trim();
   }
   return rows;
 }

@@ -63,7 +63,24 @@ final class ChatSession: ObservableObject, Identifiable {
     @Published var draft = ""
     @Published var attachments: [String] = []
     /// la cartella da cui parte Claude: le conversazioni si ritrovano solo da lì (--resume)
-    var cwd: String
+    @Published var cwd: String
+    @Published var projectId: UUID? { didSet { Chats.shared.objectWillChange.send() } }
+    /// "" = come nel Terminale (le impostazioni di Claude Code)
+    @Published var model = ""
+    @Published var effort = ""
+    /// il modello che ha risposto davvero (dall'avvio di claude)
+    @Published var modelUsed: String?
+    /// messaggi scritti mentre Claude lavora: partono appena finisce
+    @Published var queue: [Queued] = []
+    @Published var contextUsed: Int?
+    @Published var contextWindow: Int?
+    /// l'ultima volta che Beam ha letto o scritto la conversazione (per i messaggi arrivati dal Terminale)
+    var syncedAt: Date?
+
+    struct Queued: Identifiable, Hashable { var id = UUID(); var text: String; var images: [String] }
+
+    private var streamed: [UUID] = []
+    private var sendAfterStop = false
 
     private var lastPrompt = ""
     private var retriedResume = false
@@ -95,6 +112,12 @@ final class ChatSession: ObservableObject, Identifiable {
         var id: UUID, title: String, items: [ChatItem], profile: String
         var claudeSession: String?, beamSession: String, updated: Date
         var cwd: String?
+        var projectId: UUID?
+        var model: String?
+        var effort: String?
+        var contextUsed: Int?
+        var contextWindow: Int?
+        var syncedAt: Date?
     }
 
     init(_ s: Saved) {
@@ -102,11 +125,20 @@ final class ChatSession: ObservableObject, Identifiable {
         claudeSession = s.claudeSession; beamSession = s.beamSession; updated = s.updated
         /* le chat di prima della 1.14.1 partivano dalla cartella Inizio */
         cwd = s.cwd ?? ChatSession.workDir
+        projectId = s.projectId
+        model = s.model ?? ""
+        effort = s.effort ?? ""
+        contextUsed = s.contextUsed
+        contextWindow = s.contextWindow
+        syncedAt = s.syncedAt
         /* una risposta interrotta dalla chiusura dell'app non è più in corso */
         items = s.items.map { var i = $0; i.done = true; return i }
     }
 
-    var saved: Saved { Saved(id: id, title: title, items: items, profile: profile, claudeSession: claudeSession, beamSession: beamSession, updated: updated, cwd: cwd) }
+    var saved: Saved { Saved(id: id, title: title, items: items, profile: profile, claudeSession: claudeSession, beamSession: beamSession, updated: updated, cwd: cwd,
+                             projectId: projectId, model: model.isEmpty ? nil : model, effort: effort.isEmpty ? nil : effort,
+                             contextUsed: contextUsed, contextWindow: contextWindow, syncedAt: syncedAt) }
+    var project: Project? { projectId.flatMap { Projects.shared.get($0) } }
 
     var store: Store { Store.shared }
     var target: BeamProfile? { store.profile(profile) ?? (profile.isEmpty ? store.defaultTarget : nil) }
@@ -119,7 +151,9 @@ final class ChatSession: ObservableObject, Identifiable {
 
     func send(_ raw: String, images: [String] = []) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || !images.isEmpty, !running else { return }
+        guard !text.isEmpty || !images.isEmpty else { return }
+        /* come nel Terminale: scrivi mentre lavora, il messaggio parte appena finisce */
+        if running { queue.append(Queued(text: text, images: images)); return }
         if profile.isEmpty || store.profile(profile) == nil, let d = store.defaultTarget { profile = d.beamName }
         let pics = images.filter(Attach.isImage), other = images.filter { !Attach.isImage($0) }
         if items.isEmpty {
@@ -142,13 +176,15 @@ final class ChatSession: ObservableObject, Identifiable {
     }
 
     private func run(_ prompt: String) {
-        var args = ["-p", "--output-format", "stream-json", "--verbose",
+        var args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
                     "--allowedTools", ChatSession.allowed,
                     /* come nel tuo Terminale: le cose sicure le fa da solo, le rischiose le chiede */
                     "--permission-mode", "auto",
                     "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
                     "--append-system-prompt", systemNote()]
         if let s = claudeSession { args += ["--resume", s] }
+        if !model.isEmpty { args += ["--model", model] }
+        if !effort.isEmpty { args += ["--effort", effort] }
         /* file e cartelle indicati fuori dalla cartella di lavoro */
         let outside = Set(items.flatMap { $0.images ?? [] }.compactMap { p -> String? in
             guard !p.hasPrefix(cwd + "/"), !p.hasPrefix(Attach.dir.path) else { return nil }
@@ -158,8 +194,32 @@ final class ChatSession: ObservableObject, Identifiable {
         if !outside.isEmpty { args += ["--add-dir"] + outside.sorted() }
         gotResult = false
         stopped = false
+        sendAfterStop = false
+        streamed = []
         status = "Legge la richiesta"
         launch(args, stdin: prompt)
+    }
+
+    /* i messaggi in coda, tutti insieme, come un solo messaggio */
+    private func drainQueue() {
+        guard !queue.isEmpty, !running else { return }
+        let q = queue
+        queue = []
+        send(q.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"), images: q.flatMap(\.images))
+    }
+
+    /* «Manda ora»: interrompe la risposta e manda subito la coda */
+    func sendQueueNow() {
+        if running { sendAfterStop = true; stop() } else { drainQueue() }
+    }
+
+    /* /compact, come nel Terminale: riassume la conversazione e libera il contesto */
+    func compact() {
+        guard !running, claudeSession != nil else { return }
+        items.append(ChatItem(kind: .info, text: "Compatta la conversazione…"))
+        lastPrompt = "/compact"
+        retriedResume = true
+        run("/compact")
     }
 
     /* manda di nuovo l'ultimo messaggio (dopo un errore) */
@@ -188,7 +248,7 @@ final class ChatSession: ObservableObject, Identifiable {
         proc?.terminate()
     }
 
-    static func titleFrom(_ t: String) -> String {
+    nonisolated static func titleFrom(_ t: String) -> String {
         let one = t.replacingOccurrences(of: "\n", with: " ")
         return one.count > 48 ? String(one.prefix(46)).trimmingCharacters(in: .whitespaces) + "…" : one
     }
@@ -217,12 +277,29 @@ final class ChatSession: ObservableObject, Identifiable {
         case "background": mode = "La persona vuole le modifiche dietro le quinte: tramite l'API del sito con beam_fetch (WordPress REST: GET ?context=edit, modifica content.raw, POST), senza aprire editor; poi ricarica la sua scheda perché veda il risultato."
         default: mode = "Per i contenuti WordPress preferisci beam_fetch con la REST API (più veloce, nessun editor da aprire), poi ricarica la scheda; altrimenti lavora nella pagina."
         }
+        let others = store.targets.filter { $0.beamName != profile && store.access[$0.policyKey ?? ""] != "block" }
+            .compactMap { p -> String? in
+                let n = store.note(of: p)
+                return n.isEmpty ? nil : "«\(p.name)» (profile: \"\(p.beamName)\"): \(n)"
+            }
+        let myNote = target.map { store.note(of: $0) } ?? ""
+        var projectNote = ""
+        if let pr = project {
+            projectNote = "Questa chat è nel progetto «\(pr.name)»" +
+                (pr.folder.map { " (cartella \($0))" } ?? "") +
+                (pr.sites.isEmpty ? "" : "; i suoi siti: " + pr.sites.joined(separator: ", ")) + "." +
+                (pr.notes.isEmpty ? "" : " Note del progetto, da rispettare: " + pr.notes.replacingOccurrences(of: "\n", with: " "))
+        }
+        let profilesNote = (myNote.isEmpty ? "" : "Il profilo «\(name)» serve a: \(myNote). ") +
+            (others.isEmpty ? "" : "Gli altri profili, se il compito riguarda chiaramente uno di loro (dillo quando cambi): " + others.joined(separator: "; ") + ".")
         return """
         Stai rispondendo dall'app Beam per Mac: chi scrive vede le tue risposte di testo; i passi nel browser \
         compaiono raccolti in un riquadro. Rispondi in italiano, breve e concreto; usa elenchi solo se servono.
         Per il browser usa Beam nel profilo Chrome «\(name)»: passa profile: "\(profile)" alla prima \
         beam_open (con la CLI: --profile "\(profile)"), salvo che la persona chieda un altro profilo. \
         La finestra di questa chat è la sessione Beam "\(beamSession)".
+        \(profilesNote)
+        \(projectNote)
         Quando la persona ti chiede di modificare, salvare o aggiornare qualcosa, quella richiesta è già il consenso: \
         fallo e salva, senza chiedere di nuovo, e poi di' cosa hai fatto. Chiedi prima (nella risposta, la persona \
         risponde col messaggio dopo) solo per le cose importanti che non ha chiesto in modo esplicito: eliminare, \
@@ -354,10 +431,20 @@ final class ChatSession: ObservableObject, Identifiable {
                                       detail: String(stderr.suffix(600)).trimmingCharacters(in: .whitespacesAndNewlines)))
             }
         }
+        /* un testo iniziato e mai finito (interruzione) resta com'è; quelli vuoti spariscono */
+        items.removeAll { $0.kind == .assistant && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        streamed = []
         running = false
         proc = nil
         status = ""
         updated = Date()
+        syncedAt = Date()
+        if sendAfterStop || (!stopped && !queue.isEmpty) {
+            sendAfterStop = false
+            Chats.shared.save()
+            drainQueue()
+            return
+        }
         if Store.shared.nav != .chat(id) || !NSApp.isActive {
             unread = true
             if !stopped { Notify.answered(self) }
@@ -383,13 +470,47 @@ final class ChatSession: ObservableObject, Identifiable {
         /* i passi di un sotto-agente non sono la risposta di Claude */
         if j["parent_tool_use_id"] is String { return }
         switch j["type"] as? String {
+        case "stream_event":
+            /* il testo arriva parola per parola, come nel Terminale */
+            guard let e = j["event"] as? [String: Any] else { return }
+            if e["type"] as? String == "content_block_start",
+               (e["content_block"] as? [String: Any])?["type"] as? String == "text" {
+                let it = ChatItem(kind: .assistant, text: "")
+                items.append(it)
+                streamed.append(it.id)
+                status = "Scrive"
+            } else if e["type"] as? String == "content_block_delta",
+                      let d = e["delta"] as? [String: Any], d["type"] as? String == "text_delta",
+                      let t = d["text"] as? String, let last = streamed.last,
+                      let i = items.lastIndex(where: { $0.id == last }) {
+                items[i].text += t
+            }
         case "system":
             if let s = j["session_id"] as? String { claudeSession = s }
+            if j["subtype"] as? String == "init", let m = j["model"] as? String { modelUsed = m }
+            if j["subtype"] as? String == "status" {
+                if j["status"] as? String == "compacting" { status = "Compatta la conversazione" }
+            }
+            if j["subtype"] as? String == "compact_boundary" {
+                items.append(ChatItem(kind: .info, text: "Conversazione compattata: Claude ricorda il riassunto"))
+                contextUsed = nil
+            }
         case "assistant":
-            let content = (j["message"] as? [String: Any])?["content"] as? [[String: Any]] ?? []
+            let msg = j["message"] as? [String: Any] ?? [:]
+            if let u = msg["usage"] as? [String: Any] {
+                let n = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].compactMap { u[$0] as? Int }.reduce(0, +)
+                if n > 0 { contextUsed = n }
+            }
+            let content = msg["content"] as? [[String: Any]] ?? []
             for c in content {
-                if c["type"] as? String == "text", let t = c["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    items.append(ChatItem(kind: .assistant, text: t))
+                if c["type"] as? String == "text", let t = c["text"] as? String {
+                    /* il testo già arrivato a pezzi diventa quello definitivo */
+                    if let sid = streamed.first, let i = items.firstIndex(where: { $0.id == sid }) {
+                        streamed.removeFirst()
+                        if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { items.remove(at: i) } else { items[i].text = t }
+                    } else if !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        items.append(ChatItem(kind: .assistant, text: t))
+                    }
                     status = "Scrive"
                 } else if c["type"] as? String == "tool_use" {
                     let raw = c["name"] as? String ?? ""
@@ -412,6 +533,10 @@ final class ChatSession: ObservableObject, Identifiable {
         case "result":
             gotResult = true
             if let s = j["session_id"] as? String { claudeSession = s }
+            if let mu = j["modelUsage"] as? [String: Any] {
+                let w = mu.values.compactMap { ($0 as? [String: Any])?["contextWindow"] as? Int }.max()
+                if let w, w > 0 { contextWindow = w }
+            }
             if (j["is_error"] as? Bool) == true {
                 items.append(ChatItem(kind: .error, text: (j["result"] as? String) ?? "Errore", detail: j["subtype"] as? String))
             }
@@ -427,14 +552,14 @@ final class ChatSession: ObservableObject, Identifiable {
         }
     }
 
-    static func resultText(_ c: Any?) -> String {
+    nonisolated static func resultText(_ c: Any?) -> String {
         if let s = c as? String { return s }
         if let a = c as? [[String: Any]] { return a.compactMap { $0["text"] as? String }.joined(separator: "\n") }
         return ""
     }
 
     /* le righe "→" dicono cosa ha fatto un'azione; altrimenti le prime righe */
-    static func condense(_ t: String) -> String {
+    nonisolated static func condense(_ t: String) -> String {
         let lines = t.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
             .filter { !$0.hasPrefix("note: the running hub is version") }
         let arrows = lines.filter { $0.hasPrefix("→") || $0.hasPrefix("⚠") || $0.hasPrefix("✗") }
@@ -470,6 +595,8 @@ final class Chats: ObservableObject {
     }
 
     func save() {
+        /* la modalità immagini (BEAM_SHOT) non tocca le chat vere */
+        guard ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
         let keep = list.filter { !$0.isEmpty }.sorted { $0.updated > $1.updated }.prefix(60).map { s -> ChatSession.Saved in
             var x = s.saved
             if x.items.count > 400 { x.items = Array(x.items.suffix(400)) }
@@ -483,16 +610,19 @@ final class Chats: ObservableObject {
 
     /* una chat vuota già aperta si riusa, invece di farne un'altra */
     @discardableResult
-    func new(profile: String? = nil) -> ChatSession {
-        let p = profile ?? Store.shared.defaultTarget?.beamName ?? ""
+    func new(profile: String? = nil, project: Project? = nil) -> ChatSession {
+        /* in un progetto: la sua cartella e il suo profilo */
+        let p = project?.profile.flatMap { $0.isEmpty ? nil : $0 } ?? profile ?? Store.shared.defaultTarget?.beamName ?? ""
+        let c: ChatSession
         if let empty = list.first(where: { $0.isEmpty && !$0.running }) {
-            if profile != nil || empty.profile.isEmpty { empty.profile = p }
-            list.removeAll { $0.id == empty.id }
-            list.insert(empty, at: 0)
-            Store.shared.nav = .chat(empty.id)
-            return empty
+            c = empty
+            if profile != nil || project != nil || c.profile.isEmpty { c.profile = p }
+            list.removeAll { $0.id == c.id }
+        } else {
+            c = ChatSession(profile: p)
         }
-        let c = ChatSession(profile: p)
+        c.projectId = project?.id
+        c.cwd = project?.folder.flatMap { FileManager.default.fileExists(atPath: $0) ? $0 : nil } ?? ChatSession.workDir
         list.insert(c, at: 0)
         Store.shared.nav = .chat(c.id)
         return c
@@ -799,19 +929,25 @@ struct ChatView: View {
         }
         .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { Attach.drop($0, into: chat) }
         .navigationTitle(chat.title)
-        .navigationSubtitle(chat.target.map { "Profilo " + $0.name } ?? "")
+        .navigationSubtitle([chat.project?.name, chat.target.map { "Profilo " + $0.name }].compactMap { $0 }.joined(separator: " · "))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 if let w = chat.window {
                     Button { store.focusSession(w) } label: { Label("Mostra la finestra", systemImage: "macwindow") }
                         .help("Porta davanti la finestra di Chrome di questa chat")
                 }
-                Button { Chats.shared.new(profile: chat.profile) } label: { Label("Nuova chat", systemImage: "square.and.pencil") }
+                Button { TerminalBridge.open(chat) } label: { Label("Apri nel Terminale", systemImage: "terminal") }
+                    .help("Continua questa conversazione in Claude Code nel Terminale, stessa cartella e stessa finestra di Chrome. Quando torni qui, Beam carica i messaggi nuovi.")
+                    .disabled(chat.running)
+                Button { Chats.shared.new(profile: chat.profile, project: chat.project) } label: { Label("Nuova chat", systemImage: "square.and.pencil") }
                     .help("Nuova chat (⌘N)")
             }
         }
-        .onAppear { chat.unread = false; focused = true }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in chat.unread = false }
+        .onAppear { chat.unread = false; focused = true; TerminalBridge.syncIfChanged(chat) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            chat.unread = false
+            TerminalBridge.syncIfChanged(chat)
+        }
     }
 
     /* i passi consecutivi diventano un solo riquadro */
@@ -1142,6 +1278,7 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !store.picks.isEmpty { PicksBar().padding(.horizontal, 12).padding(.top, 10) }
+            QueueBar(chat: chat)
             if !chat.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1152,7 +1289,9 @@ struct Composer: View {
                     .padding(.horizontal, 14).padding(.top, 12)
                 }
             }
-            TextField(chat.attachments.isEmpty ? "Chiedi a Claude… (trascina qui file, cartelle o foto)" : "Cosa deve farci Claude?", text: $chat.draft, axis: .vertical)
+            TextField(chat.running ? "Scrivi pure: il messaggio parte appena Claude finisce" :
+                      chat.attachments.isEmpty ? "Chiedi a Claude… (trascina qui file, cartelle o foto)" : "Cosa deve farci Claude?",
+                      text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .lineLimit(1...10)
@@ -1177,11 +1316,21 @@ struct Composer: View {
                         Task { await store.run("chat-end", ["op": "end", "session": chat.beamSession, "quiet": true]) }
                     }
                 ModeMenu()
+                ModelMenu(chat: chat)
                 Spacer()
                 if store.paused {
                     Label("Beam in pausa", systemImage: "pause.circle.fill").font(.caption).foregroundStyle(BeamTheme.stop)
-                } else {
-                    Text("⌥Invio a capo").font(.caption).foregroundStyle(.tertiary)
+                }
+                ContextMeter(chat: chat)
+                if chat.running && canSend {
+                    Button(action: send) {
+                        Image(systemName: "text.badge.plus").font(.system(size: 12, weight: .semibold))
+                            .frame(width: 30, height: 30)
+                            .background(Circle().fill(BeamTheme.accent.opacity(0.85)))
+                            .foregroundStyle(Color.white)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Metti in coda (Invio): parte appena Claude finisce")
                 }
                 if chat.running {
                     Button { chat.stop() } label: {
@@ -1201,7 +1350,7 @@ struct Composer: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .help("Manda (Invio)")
+                    .help("Manda (Invio) · ⌥Invio va a capo")
                 }
             }
             .padding(.horizontal, 10).padding(.bottom, 10)
@@ -1234,7 +1383,7 @@ struct Composer: View {
     var canSend: Bool { (!chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chat.attachments.isEmpty) && !store.paused }
 
     func send() {
-        guard canSend, !chat.running else { return }
+        guard canSend else { return }
         let t = chat.draft
         let imgs = chat.attachments
         chat.draft = ""
@@ -1382,6 +1531,10 @@ struct ProfileMenu: View {
                                 Text(p.name).fontWeight(p.beamName == cur?.beamName ? .semibold : .regular)
                                 Text(p.isManaged ? "gestito · " + stateText(p.state) : (p.user?.isEmpty == false ? p.user! : (p.open == true ? "aperto" : "chiuso")))
                                     .font(.caption).foregroundStyle(.secondary)
+                                let about = store.note(of: p)
+                                if !about.isEmpty {
+                                    Text(about).font(.caption).foregroundStyle(.tertiary).lineLimit(2)
+                                }
                             }
                             Spacer()
                             if blocked { Pill(text: "bloccato", color: BeamTheme.stop) }

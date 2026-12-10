@@ -325,6 +325,8 @@ final class Store: ObservableObject {
     @Published var sites: [String: String] = [:]
     @Published var access: [String: String] = [:]
     @Published var profileGuard: [String: Bool] = [:]
+    /// quando usare un profilo, scritto dalla persona: Claude lo legge per scegliere
+    @Published var profileNotes: [String: String] = [:]
     @Published var thumbsOn = true
     @Published var pickerOn = true
     @Published var workMode = "auto"     // auto | visual | background
@@ -372,6 +374,7 @@ final class Store: ObservableObject {
         started = true
         loadConfig()
         loadCredentials()
+        Projects.shared.load()
         Chats.shared.load()
         if let first = Chats.shared.list.first { nav = .chat(first.id) } else { Chats.shared.new() }
         Task { await ensureHub() }
@@ -595,6 +598,13 @@ final class Store: ObservableObject {
         say(mode == "block" ? "\(p.name): bloccato per Claude" : mode == "ask" ? "\(p.name): Claude chiede prima" : "\(p.name): libero")
     }
 
+    func note(of p: BeamProfile) -> String { profileNotes[p.policyKey ?? ""] ?? "" }
+    func setNote(_ p: BeamProfile, _ text: String) {
+        guard let k = p.policyKey else { return }
+        profileNotes[k] = text
+        saveConfig()
+    }
+
     func setProfileGuard(_ p: BeamProfile, _ v: Bool?) {
         guard let k = p.policyKey else { return }
         if let v { profileGuard[k] = v } else { profileGuard.removeValue(forKey: k) }
@@ -681,6 +691,7 @@ final class Store: ObservableObject {
         sites = j["sites"] as? [String: String] ?? [:]
         access = j["access"] as? [String: String] ?? [:]
         profileGuard = j["profileGuard"] as? [String: Bool] ?? [:]
+        profileNotes = j["profileNotes"] as? [String: String] ?? [:]
         thumbsOn = j["thumbs"] as? Bool ?? true
         pickerOn = j["picker"] as? Bool ?? true
         workMode = j["workMode"] as? String ?? "auto"
@@ -704,6 +715,7 @@ final class Store: ObservableObject {
         j["sites"] = sites
         j["access"] = access
         j["profileGuard"] = profileGuard
+        j["profileNotes"] = profileNotes.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         j["thumbs"] = thumbsOn
         j["picker"] = pickerOn
         j["workMode"] = workMode
@@ -836,7 +848,23 @@ enum Snapshot {
             ChatItem(kind: .assistant, text: "Fatto. Il pulsante **«Scopri di più»** ora ha:\n\n- angoli arrotondati a 30 px\n- testo in maiuscolo\n\nHo ricaricato la tua scheda: lo vedi già. La modifica è nel blocco Pulsante della pagina 7, quindi resta anche se riapri l'editor."),
             ChatItem(kind: .info, text: "18 s · 4 passi"),
         ], profile: Store.shared.defaultTarget?.beamName ?? "", claudeSession: nil, beamSession: "app-demo01", updated: Date()))
+        var pr = Project(name: "Polin")
+        pr.folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Local Sites").path
+        pr.notes = "Il codice si prova prima in locale"
+        Projects.shared.list.insert(pr, at: 0)
+        demo.projectId = pr.id
+        demo.contextUsed = 64_000
+        demo.contextWindow = 200_000
+        demo.queue = [ChatSession.Queued(text: "e poi controlla anche la versione mobile", images: [])]
         Chats.shared.list.insert(demo, at: 0)
+        let t0 = Date()
+        let term = await Task.detached { TerminalBridge.recent() }.value
+        print("terminale: \(term.count) conversazioni in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+        for s in term.prefix(4) { print("  · \(s.title) — \(s.cwd)") }
+        if let first = term.first {
+            let its = await Task.detached { TerminalBridge.items(first.file) }.value
+            print("  prima: \(its.count) elementi, \(its.filter { $0.kind == .user }.count) messaggi tuoi, \(its.filter { $0.kind == .tool }.count) passi")
+        }
         if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"), let img = NSImage(contentsOf: icon), let p = Attach.save(img) {
             demo.items[0].images = [p]
             demo.attachments = [p]
@@ -1027,7 +1055,11 @@ enum Nav: Hashable {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chats = Chats.shared
+    @ObservedObject var projects = Projects.shared
     @Environment(\.openWindow) private var openWindow
+    @State private var editing: Project?
+    @State private var editingIsNew = false
+    @State private var showTerminal = false
     @State private var renaming: ChatSession?
     @State private var renameText = ""
 
@@ -1046,20 +1078,39 @@ struct RootView: View {
                     .badge(store.approvals.count)
                     .tag(Nav.overview)
 
-                SwiftUI.Section {
-                    ForEach(chats.list) { c in
-                        SidebarChatRow(chat: c)
-                            .tag(Nav.chat(c.id))
-                            .contextMenu {
-                                if let w = c.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
-                                if c.running { Button("Ferma la risposta") { c.stop() } }
-                                Button("Rinomina…") { renameText = c.title; renaming = c }
-                                Divider()
-                                Button("Chiudi la chat") { chats.close(c) }
+                /* un gruppo per progetto, poi le chat senza progetto */
+                ForEach(projects.list) { pr in
+                    SwiftUI.Section(isExpanded: Binding(get: { !(pr.collapsed ?? false) }, set: { _ in projects.toggle(pr) })) {
+                        let mine = chats.list.filter { $0.projectId == pr.id }
+                        ForEach(mine) { c in chatRow(c) }
+                        if mine.isEmpty {
+                            Button { _ = chats.new(project: pr) } label: {
+                                Label("Nuova chat nel progetto", systemImage: "plus").foregroundStyle(.secondary)
                             }
+                            .buttonStyle(.plain)
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent.opacity(0.8))
+                            Text(pr.name)
+                            Spacer()
+                            Button { _ = chats.new(project: pr) } label: { Image(systemName: "plus") }
+                                .buttonStyle(.borderless).help("Nuova chat in «\(pr.name)»")
+                        }
+                        .contextMenu {
+                            Button("Nuova chat") { _ = chats.new(project: pr) }
+                            Button("Modifica il progetto…") { editingIsNew = false; editing = pr }
+                            if let f = pr.folder { Button("Mostra la cartella nel Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: f)) } }
+                        }
                     }
-                } header: {
-                    Text("Chat")
+                }
+                let loose = chats.list.filter { c in c.projectId.flatMap { projects.get($0) } == nil }
+                if !loose.isEmpty || projects.list.isEmpty {
+                    SwiftUI.Section {
+                        ForEach(loose) { c in chatRow(c) }
+                    } header: {
+                        Text(projects.list.isEmpty ? "Chat" : "Altre chat")
+                    }
                 }
 
                 SwiftUI.Section("Beam") {
@@ -1070,18 +1121,24 @@ struct RootView: View {
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
             .safeAreaInset(edge: .top) {
-                Button { chats.new() } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "square.and.pencil")
-                        Text("Nuova chat")
-                        Spacer()
-                        Text("⌘N").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Button { chats.new() } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: "square.and.pencil")
+                            Text("Nuova chat").lineLimit(1).fixedSize()
+                            Spacer(minLength: 4)
+                            Text("⌘N").font(.caption).foregroundStyle(.secondary).fixedSize()
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(BeamTheme.accent.opacity(0.14)))
+                        .contentShape(Rectangle())
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 7)
-                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(BeamTheme.accent.opacity(0.14)))
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    sideButton("folder.badge.plus", "Nuovo progetto: cartella, profilo, siti e note insieme") {
+                        editingIsNew = true; editing = Project(name: "")
+                    }
+                    sideButton("terminal", "Continua qui una conversazione aperta nel Terminale") { showTerminal = true }
                 }
-                .buttonStyle(.plain)
                 .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 2)
             }
             .safeAreaInset(edge: .bottom) { hubFooter.padding(.horizontal, 14).padding(.vertical, 10) }
@@ -1113,6 +1170,8 @@ struct RootView: View {
                 Button("Annulla", role: .cancel) { renaming = nil }
             }
             .onAppear(perform: growWindowOnce)
+            .sheet(item: $editing) { pr in ProjectEditor(project: pr, isNew: editingIsNew).environmentObject(store) }
+            .sheet(isPresented: $showTerminal) { TerminalSessionsView() }
             .onAppear { store.openMain = { openWindow(id: "main") } }
             .toolbar {
                 ToolbarItem(placement: .navigation) {
@@ -1126,6 +1185,38 @@ struct RootView: View {
                 }
             }
         }
+    }
+
+    func sideButton(_ icon: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .frame(width: 32, height: 31)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.06)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    func chatRow(_ c: ChatSession) -> some View {
+        SidebarChatRow(chat: c)
+            .tag(Nav.chat(c.id))
+            .contextMenu {
+                if let w = c.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
+                if c.running { Button("Ferma la risposta") { c.stop() } }
+                Button("Rinomina…") { renameText = c.title; renaming = c }
+                Button("Apri nel Terminale") { TerminalBridge.open(c) }.disabled(c.running)
+                Menu("Sposta nel progetto") {
+                    ForEach(projects.list) { pr in
+                        Button(pr.name) { c.projectId = pr.id; chats.save() }.disabled(c.projectId == pr.id)
+                    }
+                    if !projects.list.isEmpty { Divider() }
+                    Button("Nessun progetto") { c.projectId = nil; chats.save() }.disabled(c.projectId == nil)
+                    Button("Nuovo progetto…") { editingIsNew = true; editing = Project(name: "") }
+                }
+                Divider()
+                Button("Chiudi la chat") { chats.close(c) }
+            }
     }
 
     /* chi aveva la finestra piccola di prima la ritrova grande, una volta */

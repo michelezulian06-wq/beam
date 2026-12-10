@@ -287,6 +287,8 @@ struct ProfileDetail: View {
     @Environment(\.dismiss) private var dismiss
     let id: String
     @State private var newSite = ""
+    @State private var about = ""
+    @State private var aboutLoaded = false
     @State private var siteErr: String?
     @State private var newAlias = ""
     @State private var loginURL = ""
@@ -339,6 +341,16 @@ struct ProfileDetail: View {
                         Spacer()
                     }
                     if p.isManaged { managedActions(p) }
+                }
+
+                SwiftUI.Section {
+                    TextField("es. Account dell'agenzia: WordPress dei clienti, Search Console, Google Ads", text: $about, axis: .vertical)
+                        .lineLimit(2...5)
+                        .onAppear { if !aboutLoaded { about = store.note(of: p); aboutLoaded = true } }
+                        .onChange(of: about) { _, v in store.setNote(p, v) }
+                } header: { Text("Quando usarlo") } footer: {
+                    Text("Claude legge questa descrizione per scegliere il profilo giusto quando non glielo dici (anche dal Terminale, in «beam profiles»).")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 SwiftUI.Section {
