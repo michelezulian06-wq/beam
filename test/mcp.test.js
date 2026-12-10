@@ -130,7 +130,7 @@ const callTool = (name, args) => rpc('tools/call', { name, arguments: args });
 
   const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '0' } });
   ok('initialize answers with the protocol asked for', init.result && init.result.protocolVersion === '2025-06-18');
-  ok('initialize carries the working rules', /ask the user before saving/.test(init.result.instructions || ''));
+  ok('initialize carries the working rules', /already their consent/.test(init.result.instructions || '') && /never type credentials/.test(init.result.instructions || ''));
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
 
   const old = await rpc('initialize', { protocolVersion: '1999-01-01' });
