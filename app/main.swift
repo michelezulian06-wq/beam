@@ -164,6 +164,11 @@ struct Credential: Codable, Identifiable, Hashable {
 // MARK: - Percorsi
 
 enum Paths {
+    /// modalità di prova (immagini, misura): non si salva niente di vero
+    static var dryRun: Bool {
+        let e = ProcessInfo.processInfo.environment
+        return e["BEAM_SHOT"] != nil || e["BEAM_SELFTEST"] != nil
+    }
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static var beamHome: URL {
         if let h = ProcessInfo.processInfo.environment["BEAM_HOME"] { return URL(fileURLWithPath: h) }
@@ -376,6 +381,7 @@ final class Store: ObservableObject {
         loadCredentials()
         Projects.shared.load()
         Chats.shared.load()
+        Chats.shared.startReaper()
         if let first = Chats.shared.list.first { nav = .chat(first.id) } else { Chats.shared.new() }
         Task { await ensureHub() }
         Task {
@@ -786,6 +792,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         HotKey.register()
         Task { @MainActor in Store.shared.start() }
         if let dir = ProcessInfo.processInfo.environment["BEAM_SHOT"] { Task { @MainActor in await Snapshot.run(dir) } }
+        if ProcessInfo.processInfo.environment["BEAM_SELFTEST"] != nil { Task { @MainActor in await SelfTest.run() } }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -794,8 +801,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             Chats.shared.stopAll()
+            Chats.shared.closeAll()
             /* la modalità immagini non tocca le chat vere */
-            if ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil { Chats.shared.save() }
+            if !Paths.dryRun { Chats.shared.save() }
         }
     }
 
@@ -833,6 +841,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 }
 
+/* BEAM_SELFTEST=1: una chat vera (non salvata) misura quanto ci mette Claude:
+   accensione in anticipo, primo messaggio, secondo, interruzione. Poi esce. */
+@MainActor
+enum SelfTest {
+    static func run() async {
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        let c = ChatSession(profile: Store.shared.defaultTarget?.beamName ?? "")
+        c.model = "haiku"
+        Chats.shared.list.insert(c, at: 0)
+        Store.shared.nav = .chat(c.id)
+        c.prewarm()
+        print("acceso in anticipo: \(c.isWarm)")
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        func timed(_ text: String) async -> (Double?, Double) {
+            let t0 = Date(), before = c.items.count
+            c.send(text)
+            var first: Double?
+            while Date().timeIntervalSince(t0) < 60 {
+                if first == nil, c.items.dropFirst(before).contains(where: { $0.kind == .assistant && !$0.text.isEmpty }) {
+                    first = Date().timeIntervalSince(t0)
+                }
+                if !c.running && Date().timeIntervalSince(t0) > 0.3 { break }
+                try? await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return (first, Date().timeIntervalSince(t0))
+        }
+        let a = await timed("Rispondi solo: uno")
+        print(String(format: "messaggio 1: prima parola %.2f s, fine %.2f s — %@", a.0 ?? -1, a.1, c.lastAnswer ?? "—"))
+        let b = await timed("Rispondi solo: due")
+        print(String(format: "messaggio 2: prima parola %.2f s, fine %.2f s — %@", b.0 ?? -1, b.1, c.lastAnswer ?? "—"))
+        print("stesso processo: \(c.isWarm), sessione \(c.claudeSession ?? "—")")
+        let t0 = Date()
+        c.send("Conta da 1 a 3000, un numero per riga, senza altro testo.")
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        c.stop()
+        while c.running && Date().timeIntervalSince(t0) < 15 { try? await Task.sleep(nanoseconds: 50_000_000) }
+        print(String(format: "interrotto dopo %.1f s, processo ancora acceso: %@, ultima riga: %@", Date().timeIntervalSince(t0),
+                     c.isWarm ? "sì" : "no", c.items.last?.text ?? "—"))
+        let d = await timed("Rispondi solo: tre")
+        print(String(format: "dopo l'interruzione: prima parola %.2f s — %@", d.0 ?? -1, c.lastAnswer ?? "—"))
+        c.closeProcess()
+        NSApp.terminate(nil)
+    }
+}
+
 /* BEAM_SHOT=<cartella>: immagini della finestra (Panoramica, una chat di
    esempio), per controllare la grafica senza toccare lo schermo; poi esce */
 @MainActor
@@ -855,7 +908,6 @@ enum Snapshot {
         demo.projectId = pr.id
         demo.contextUsed = 64_000
         demo.contextWindow = 200_000
-        demo.queue = [ChatSession.Queued(text: "e poi controlla anche la versione mobile", images: [])]
         Chats.shared.list.insert(demo, at: 0)
         let t0 = Date()
         let term = await Task.detached { TerminalBridge.recent() }.value

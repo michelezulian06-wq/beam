@@ -51,7 +51,7 @@ final class Projects: ObservableObject {
     }
 
     func save() {
-        guard ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
+        guard !Paths.dryRun else { return }
         try? FileManager.default.createDirectory(at: Paths.beamHome, withIntermediateDirectories: true)
         if let d = try? JSONEncoder().encode(list) { try? d.write(to: file, options: .atomic) }
     }
@@ -322,6 +322,7 @@ enum TerminalBridge {
         guard force || m > seen.addingTimeInterval(5) else { return }
         let fresh = items(f)
         guard !fresh.isEmpty else { return }
+        chat.closeProcess()
         chat.items = fresh
         chat.items.append(ChatItem(kind: .info, text: "Aggiornata con i messaggi del Terminale", done: true))
         chat.syncedAt = Date()
@@ -339,6 +340,8 @@ enum TerminalBridge {
         lines.append("clear")
         lines.append(chat.claudeSession.map { "exec claude --resume \(q($0))" } ?? "exec claude")
         let f = dir.appendingPathComponent((chat.claudeSession ?? chat.beamSession) + ".command")
+        /* la stessa conversazione non resta accesa anche qui */
+        chat.closeProcess()
         do {
             try (lines.joined(separator: "\n") + "\n").write(to: f, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
@@ -448,8 +451,8 @@ struct ModelMenu: View {
         .padding(.horizontal, 9).padding(.vertical, 4)
         .background(Capsule().fill(Color.primary.opacity(0.06)))
         .help("Modello e sforzo di questa chat (si possono cambiare anche a metà)")
-        .onChange(of: chat.model) { _, _ in Chats.shared.save() }
-        .onChange(of: chat.effort) { _, _ in Chats.shared.save() }
+        .onChange(of: chat.model) { _, _ in Chats.shared.save(); chat.prewarm() }
+        .onChange(of: chat.effort) { _, _ in Chats.shared.save(); chat.prewarm() }
     }
 }
 
@@ -488,34 +491,6 @@ struct ContextMeter: View {
                 .padding(14)
             }
             .help("Contesto usato: \(Int(f * 100))%. Clic per compattare la conversazione.")
-        }
-    }
-}
-
-/* i messaggi scritti mentre Claude lavora */
-struct QueueBar: View {
-    @ObservedObject var chat: ChatSession
-    var body: some View {
-        if !chat.queue.isEmpty {
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(chat.queue) { q in
-                    HStack(spacing: 8) {
-                        Image(systemName: "clock").font(.caption).foregroundStyle(.secondary)
-                        Text(q.text.isEmpty ? "\(q.images.count) allegati" : q.text).font(.callout).lineLimit(2)
-                        Spacer()
-                        Button { chat.queue.removeAll { $0.id == q.id } } label: { Image(systemName: "xmark") }
-                            .buttonStyle(.borderless).help("Togli dalla coda")
-                    }
-                }
-                HStack {
-                    Text(chat.running ? "In coda: parte appena Claude finisce" : "In coda").font(.caption).foregroundStyle(.secondary)
-                    Spacer()
-                    Button(chat.running ? "Interrompi e manda ora" : "Manda") { chat.sendQueueNow() }.controlSize(.small)
-                }
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(BeamTheme.accent.opacity(0.08)))
-            .padding(.horizontal, 12).padding(.top, 10)
         }
     }
 }

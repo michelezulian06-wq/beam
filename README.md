@@ -279,9 +279,13 @@ bash app/build.sh        # → /Applications/Beam.app
   for Claude; a new chat in a project starts there. **Terminal bridge**:
   continue here a conversation opened with `claude` in the Terminal, or open
   a Beam chat in the Terminal (`claude --resume`, same folder, same Chrome
-  window); coming back, the messages written there show up in Beam. The answer
-  streams in as it is written; messages typed while Claude works are queued
-  (or sent now, interrupting); model and effort per chat; a context ring with
+  window); coming back, the messages written there show up in Beam. Each chat keeps
+  its own Claude Code running (`--input-format stream-json`), started as soon
+  as the chat is opened, so a message gets its first word in about a second
+  instead of three; at most four stay on, idle ones turn off after 20 minutes.
+  The answer streams in as it is written; a message typed while Claude works
+  reaches it at its next step, as in the Terminal; Stop interrupts without
+  closing it; model and effort per chat; a context ring with
   Compact (`/compact`). Each profile can have a description ("use it for…",
   `profileNotes` in config.json): Claude reads it to pick the profile, also
   from the Terminal in `beam profiles`.

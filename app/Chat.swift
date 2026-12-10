@@ -70,17 +70,12 @@ final class ChatSession: ObservableObject, Identifiable {
     @Published var effort = ""
     /// il modello che ha risposto davvero (dall'avvio di claude)
     @Published var modelUsed: String?
-    /// messaggi scritti mentre Claude lavora: partono appena finisce
-    @Published var queue: [Queued] = []
     @Published var contextUsed: Int?
     @Published var contextWindow: Int?
     /// l'ultima volta che Beam ha letto o scritto la conversazione (per i messaggi arrivati dal Terminale)
     var syncedAt: Date?
 
-    struct Queued: Identifiable, Hashable { var id = UUID(); var text: String; var images: [String] }
-
     private var streamed: [UUID] = []
-    private var sendAfterStop = false
 
     private var lastPrompt = ""
     private var retriedResume = false
@@ -152,8 +147,6 @@ final class ChatSession: ObservableObject, Identifiable {
     func send(_ raw: String, images: [String] = []) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty else { return }
-        /* come nel Terminale: scrivi mentre lavora, il messaggio parte appena finisce */
-        if running { queue.append(Queued(text: text, images: images)); return }
         if profile.isEmpty || store.profile(profile) == nil, let d = store.defaultTarget { profile = d.beamName }
         let pics = images.filter(Attach.isImage), other = images.filter { !Attach.isImage($0) }
         if items.isEmpty {
@@ -168,49 +161,37 @@ final class ChatSession: ObservableObject, Identifiable {
                 " come riferimento: " + pics.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
         }
         if !other.isEmpty { prompt += "\n\n" + other.map { Attach.quoted($0) }.joined(separator: " ") }
+        /* quello che la persona ha indicato con ⌥clic adesso */
+        let picks = store.picks
+        if !picks.isEmpty {
+            prompt += "\n\n[Indicati con ⌥clic nel suo Chrome: " +
+                picks.map { "\($0.n). \($0.what) su \($0.host)" }.joined(separator: "; ") + "]"
+        }
         updated = Date()
         lastPrompt = prompt
         retriedResume = false
-        run(prompt)
+        deliver(prompt)
         Chats.shared.save()
     }
 
-    private func run(_ prompt: String) {
-        var args = ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                    "--allowedTools", ChatSession.allowed,
-                    /* come nel tuo Terminale: le cose sicure le fa da solo, le rischiose le chiede */
-                    "--permission-mode", "auto",
-                    "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
-                    "--append-system-prompt", systemNote()]
-        if let s = claudeSession { args += ["--resume", s] }
-        if !model.isEmpty { args += ["--model", model] }
-        if !effort.isEmpty { args += ["--effort", effort] }
-        /* file e cartelle indicati fuori dalla cartella di lavoro */
-        let outside = Set(items.flatMap { $0.images ?? [] }.compactMap { p -> String? in
-            guard !p.hasPrefix(cwd + "/"), !p.hasPrefix(Attach.dir.path) else { return nil }
-            var dir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: p, isDirectory: &dir) ? (dir.boolValue ? p : (p as NSString).deletingLastPathComponent) : nil
-        })
-        if !outside.isEmpty { args += ["--add-dir"] + outside.sorted() }
+    /* mentre Claude lavora il messaggio gli arriva al passo dopo, come nel Terminale */
+    private func deliver(_ prompt: String) {
+        if running, proc?.isRunning == true {
+            write(prompt)
+            status = "Ha ricevuto il tuo messaggio"
+            return
+        }
+        guard ensureProcess() else { return }
+        beginTurn()
+        write(prompt)
+    }
+
+    private func beginTurn() {
         gotResult = false
         stopped = false
-        sendAfterStop = false
         streamed = []
         status = "Legge la richiesta"
-        launch(args, stdin: prompt)
-    }
-
-    /* i messaggi in coda, tutti insieme, come un solo messaggio */
-    private func drainQueue() {
-        guard !queue.isEmpty, !running else { return }
-        let q = queue
-        queue = []
-        send(q.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n"), images: q.flatMap(\.images))
-    }
-
-    /* «Manda ora»: interrompe la risposta e manda subito la coda */
-    func sendQueueNow() {
-        if running { sendAfterStop = true; stop() } else { drainQueue() }
+        running = true
     }
 
     /* /compact, come nel Terminale: riassume la conversazione e libera il contesto */
@@ -219,7 +200,7 @@ final class ChatSession: ObservableObject, Identifiable {
         items.append(ChatItem(kind: .info, text: "Compatta la conversazione…"))
         lastPrompt = "/compact"
         retriedResume = true
-        run("/compact")
+        deliver("/compact")
     }
 
     /* manda di nuovo l'ultimo messaggio (dopo un errore) */
@@ -240,12 +221,20 @@ final class ChatSession: ObservableObject, Identifiable {
          "mkdir", "touch", "cp", "mdls", "plutil"].map { "Bash(\($0):*)" })
         .joined(separator: ",")
 
+    /* Ferma: Claude interrompe il passo in corso, il processo resta acceso */
     func stop() {
         /* le sue richieste di permesso in sospeso non servono più */
         for a in store.approvals where a.session == beamSession && a.isTool { store.approve(a, false) }
         guard running else { return }
         stopped = true
-        proc?.terminate()
+        control(["subtype": "interrupt"])
+        let me = launchId
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.launchId == me, self.running, self.stopped else { return }
+                self.proc?.terminate()
+            }
+        }
     }
 
     nonisolated static func titleFrom(_ t: String) -> String {
@@ -265,12 +254,9 @@ final class ChatSession: ObservableObject, Identifiable {
 
     private func systemNote() -> String {
         let name = target?.name ?? profile
-        let picks = store.picks
-        let pointed = picks.isEmpty
-            ? "Se la persona dice «questo» o «qui», parla della scheda che ha davanti nel suo Chrome: chiama beam_here per primo."
-            : "La persona ha indicato con ⌥clic \(picks.count == 1 ? "un elemento" : "\(picks.count) elementi") nel suo Chrome (" +
-              picks.map { "\($0.n). \($0.what) su \($0.host)" }.joined(separator: "; ") +
-              "): quando dice «questo» intende quelli. Chiama beam_here per primo: lavori nella sua scheda e hai selettore, stile, html e dati WordPress."
+        let pointed = "Se la persona dice «questo» o «qui», parla della scheda che ha davanti nel suo Chrome, o degli elementi " +
+            "che ha indicato con ⌥clic (te li elenca il messaggio, tra parentesi quadre): chiama beam_here per primo, " +
+            "lavori nella sua scheda e hai selettore, stile, html e dati WordPress."
         let mode: String
         switch store.workMode {
         case "visual": mode = "La persona vuole le modifiche in modo visivo: nella pagina o nell'editor del sito, passo per passo, niente chiamate API."
@@ -316,14 +302,90 @@ final class ChatSession: ObservableObject, Identifiable {
         """
     }
 
-    // MARK: processo
+    // MARK: processo (uno per chat, acceso finché serve)
 
-    private func launch(_ args: [String], stdin: String) {
+    /// gli argomenti di avvio, senza --resume: se cambiano, il processo si riavvia
+    private func launchArgs() -> [String] {
+        var args = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                    "--include-partial-messages",
+                    "--allowedTools", ChatSession.allowed,
+                    /* come nel tuo Terminale: le cose sicure le fa da solo, le rischiose le chiede */
+                    "--permission-mode", "auto",
+                    "--permission-prompt-tool", "mcp__plugin_beam-chrome_beam__beam_permit",
+                    "--append-system-prompt", systemNote()]
+        if !model.isEmpty { args += ["--model", model] }
+        if !effort.isEmpty { args += ["--effort", effort] }
+        /* file e cartelle indicati fuori dalla cartella di lavoro */
+        let outside = Set(items.flatMap { $0.images ?? [] }.compactMap { p -> String? in
+            guard !p.hasPrefix(cwd + "/"), !p.hasPrefix(Attach.dir.path) else { return nil }
+            var dir: ObjCBool = false
+            return FileManager.default.fileExists(atPath: p, isDirectory: &dir) ? (dir.boolValue ? p : (p as NSString).deletingLastPathComponent) : nil
+        })
+        if !outside.isEmpty { args += ["--add-dir"] + outside.sorted() }
+        return args
+    }
+
+    private var procKey = ""
+    /// l'ultima volta che la chat è stata usata: le chat ferme da un po' spengono il processo
+    var lastUsed = Date.distantPast
+    var isWarm: Bool { proc?.isRunning == true }
+
+    /* acceso e pronto: Claude Code impiega ~2 s ad avviarsi e collegare gli strumenti,
+       così li spende mentre scrivi, non dopo */
+    @discardableResult
+    func ensureProcess() -> Bool {
+        lastUsed = Date()
+        let args = launchArgs()
+        let key = ([cwd, profile] + args).joined(separator: "\u{1}")
+        if let p = proc, p.isRunning {
+            if procKey == key || running { return true }
+            closeProcess()
+        }
+        launch(args, key: key)
+        return proc != nil
+    }
+
+    func prewarm() {
+        guard !running, ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
+        ensureProcess()
+        Chats.shared.trimWarm()
+    }
+
+    /* spegne il processo (chat chiusa, ferma da tempo, Terminale, uscita) */
+    func closeProcess() {
+        guard let p = proc else { return }
+        launchId += 1
+        proc = nil
+        stdin = nil
+        if running { finishTurn(stoppedByExit: true) }
+        try? p.standardInput.flatMap { $0 as? Pipe }?.fileHandleForWriting.close()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if p.isRunning { p.terminate() } }
+    }
+
+    private var stdin: FileHandle?
+    private let writeQueue = DispatchQueue(label: "beam.chat.stdin")
+
+    private func write(_ text: String) {
+        let msg: [String: Any] = ["type": "user", "message": ["role": "user", "content": [["type": "text", "text": text]]]]
+        send(json: msg)
+    }
+
+    private func control(_ request: [String: Any]) {
+        send(json: ["type": "control_request", "request_id": "beam-" + UUID().uuidString.prefix(8).lowercased(), "request": request])
+    }
+
+    private func send(json: [String: Any]) {
+        guard let h = stdin, var d = try? JSONSerialization.data(withJSONObject: json) else { return }
+        d.append(0x0A)
+        writeQueue.async { try? h.write(contentsOf: d) }
+    }
+
+    private func launch(_ args: [String], key: String) {
         try? FileManager.default.createDirectory(atPath: ChatSession.scratchDir, withIntermediateDirectories: true)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
         /* una shell di login, così `claude` si trova come nel Terminale */
-        p.arguments = ["-lc", "exec claude \"$@\"", "claude"] + args
+        p.arguments = ["-lc", "exec claude \"$@\"", "claude"] + args + (claudeSession.map { ["--resume", $0] } ?? [])
         p.environment = env
         /* dalla cartella Inizio macOS può chiedere a Beam l'accesso a Foto, Musica,
            Documenti…: con l'Accesso completo al disco (DiskAccess) non chiede più */
@@ -338,15 +400,13 @@ final class ChatSession: ObservableObject, Identifiable {
         let me = launchId
         outEOF = false
         exitCode = nil
-        /* l'uscita del processo e la fine dell'output arrivano in ordine
-           sparso: la risposta si chiude solo quando ci sono tutte e due */
         out.fileHandleForReading.readabilityHandler = { [weak self] h in
             let d = h.availableData
             if d.isEmpty { h.readabilityHandler = nil }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.launchId == me else { return }
-                    if d.isEmpty { self.outEOF = true; self.maybeFinish() } else { self.take(d) }
+                    if d.isEmpty { self.outEOF = true; self.maybeExited() } else { self.take(d) }
                 }
             }
         }
@@ -367,13 +427,13 @@ final class ChatSession: ObservableObject, Identifiable {
                 MainActor.assumeIsolated {
                     guard let self, self.launchId == me else { return }
                     self.exitCode = code
-                    self.maybeFinish()
+                    self.maybeExited()
                     /* un processo figlio che tiene aperto l'output non deve bloccare la chat */
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                         MainActor.assumeIsolated {
-                            guard self.launchId == me, self.running else { return }
+                            guard self.launchId == me, self.proc != nil else { return }
                             self.outEOF = true
-                            self.maybeFinish()
+                            self.maybeExited()
                         }
                     }
                 }
@@ -382,13 +442,8 @@ final class ChatSession: ObservableObject, Identifiable {
         do {
             try p.run()
             proc = p
-            running = true
-            let w = inp.fileHandleForWriting
-            let data = Data(stdin.utf8)
-            DispatchQueue.global(qos: .userInitiated).async {
-                try? w.write(contentsOf: data)
-                try? w.close()
-            }
+            procKey = key
+            stdin = inp.fileHandleForWriting
         } catch {
             items.append(ChatItem(kind: .error, text: "Non riesco ad avviare Claude: \(error.localizedDescription)"))
         }
@@ -398,18 +453,13 @@ final class ChatSession: ObservableObject, Identifiable {
     private var outEOF = false
     private var exitCode: Int32?
 
-    private func maybeFinish() {
-        guard running, outEOF, let code = exitCode else { return }
+    /* il processo è uscito: se stava rispondendo, la risposta finisce qui */
+    private func maybeExited() {
+        guard proc != nil, outEOF, let code = exitCode else { return }
         if !buffer.isEmpty { line(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
-        finish(code)
-    }
-
-    private func finish(_ code: Int32) {
-        /* un passo rimasto a metà non è riuscito */
-        for i in items.indices where items[i].kind == .tool && !items[i].done {
-            items[i].done = true
-            if stopped || code != 0 || !gotResult { items[i].ok = false; items[i].detail = items[i].detail ?? "interrotto" }
-        }
+        proc = nil
+        stdin = nil
+        guard running else { return }
         /* la conversazione da riprendere non c'è più: si riparte, una volta */
         if !gotResult && !stopped && claudeSession != nil && !retriedResume && stderr.contains("No conversation found") {
             retriedResume = true
@@ -417,38 +467,41 @@ final class ChatSession: ObservableObject, Identifiable {
             cwd = ChatSession.workDir
             items.append(ChatItem(kind: .info, text: "La conversazione di prima non si trova più: Claude riparte senza ricordare i messaggi precedenti"))
             running = false
-            proc = nil
-            run(lastPrompt)
+            deliver(lastPrompt)
             return
         }
-        if !gotResult {
-            if stopped {
-                items.append(ChatItem(kind: .info, text: "Fermato da te"))
-            } else if code == 127 || stderr.contains("command not found") {
+        if !stopped {
+            if code == 127 || stderr.contains("command not found") {
                 items.append(ChatItem(kind: .error, text: "Claude Code non trovato: controlla che `claude` funzioni nel Terminale."))
-            } else if code != 0 {
+            } else {
                 items.append(ChatItem(kind: .error, text: "Claude si è fermato (codice \(code)).",
                                       detail: String(stderr.suffix(600)).trimmingCharacters(in: .whitespacesAndNewlines)))
             }
         }
+        finishTurn(stoppedByExit: true)
+    }
+
+    /* fine di una risposta: l'evento «result», o il processo che esce a metà */
+    private func finishTurn(stoppedByExit: Bool = false) {
+        /* un passo rimasto a metà non è riuscito */
+        for i in items.indices where items[i].kind == .tool && !items[i].done {
+            items[i].done = true
+            if stopped || stoppedByExit { items[i].ok = false; items[i].detail = items[i].detail ?? "interrotto" }
+        }
+        if stopped { items.append(ChatItem(kind: .info, text: "Fermato da te")) }
         /* un testo iniziato e mai finito (interruzione) resta com'è; quelli vuoti spariscono */
         items.removeAll { $0.kind == .assistant && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         streamed = []
         running = false
-        proc = nil
         status = ""
         updated = Date()
         syncedAt = Date()
-        if sendAfterStop || (!stopped && !queue.isEmpty) {
-            sendAfterStop = false
-            Chats.shared.save()
-            drainQueue()
-            return
-        }
+        lastUsed = Date()
         if Store.shared.nav != .chat(id) || !NSApp.isActive {
             unread = true
             if !stopped { Notify.answered(self) }
         }
+        stopped = false
         Chats.shared.save()
     }
 
@@ -469,7 +522,10 @@ final class ChatSession: ObservableObject, Identifiable {
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return }
         /* i passi di un sotto-agente non sono la risposta di Claude */
         if j["parent_tool_use_id"] is String { return }
-        switch j["type"] as? String {
+        let kind = j["type"] as? String
+        /* un messaggio arrivato proprio mentre finiva: Claude riparte da solo */
+        if !running, kind == "stream_event" || kind == "assistant" { beginTurn() }
+        switch kind {
         case "stream_event":
             /* il testo arriva parola per parola, come nel Terminale */
             guard let e = j["event"] as? [String: Any] else { return }
@@ -548,6 +604,8 @@ final class ChatSession: ObservableObject, Identifiable {
             let steps = items.reversed().prefix { $0.kind != .user }.filter { $0.kind == .tool }.count
             if steps > 0 { bits.append(steps == 1 ? "1 passo" : "\(steps) passi") }
             if !bits.isEmpty { items.append(ChatItem(kind: .info, text: bits.joined(separator: " · "))) }
+            /* la risposta è finita; il processo resta acceso per il messaggio dopo */
+            finishTurn()
         default: break
         }
     }
@@ -596,7 +654,7 @@ final class Chats: ObservableObject {
 
     func save() {
         /* la modalità immagini (BEAM_SHOT) non tocca le chat vere */
-        guard ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
+        guard !Paths.dryRun else { return }
         let keep = list.filter { !$0.isEmpty }.sorted { $0.updated > $1.updated }.prefix(60).map { s -> ChatSession.Saved in
             var x = s.saved
             if x.items.count > 400 { x.items = Array(x.items.suffix(400)) }
@@ -630,6 +688,7 @@ final class Chats: ObservableObject {
 
     func close(_ c: ChatSession) {
         c.stop()
+        c.closeProcess()
         /* le foto allegate erano solo per questa chat */
         for p in c.items.flatMap({ $0.images ?? [] }) + c.attachments where p.hasPrefix(Attach.dir.path) {
             try? FileManager.default.removeItem(atPath: p)
@@ -650,6 +709,27 @@ final class Chats: ObservableObject {
     }
 
     func stopAll() { for c in list where c.running { c.stop() } }
+
+    /* all'uscita: ogni Claude Code acceso si spegne con l'app */
+    func closeAll() { for c in list { c.closeProcess() } }
+
+    /* al massimo 4 Claude Code accesi senza lavorare (~330 MB l'uno): restano quelli
+       usati da poco; uno fermo da più di 20 minuti si spegne. La chat aperta resta accesa. */
+    func trimWarm() {
+        let current: UUID? = { if case .chat(let id) = Store.shared.nav { return id }; return nil }()
+        let idle = list.filter { $0.isWarm && !$0.running && $0.id != current }.sorted { $0.lastUsed > $1.lastUsed }
+        for (i, c) in idle.enumerated() where i >= 3 || c.lastUsed < Date().addingTimeInterval(-20 * 60) {
+            c.closeProcess()
+        }
+    }
+
+    private var reaper: Timer?
+    func startReaper() {
+        guard reaper == nil else { return }
+        reaper = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            Task { @MainActor in Chats.shared.trimWarm() }
+        }
+    }
 
     func select(offset: Int) {
         guard !list.isEmpty else { return }
@@ -943,7 +1023,13 @@ struct ChatView: View {
                     .help("Nuova chat (⌘N)")
             }
         }
-        .onAppear { chat.unread = false; focused = true; TerminalBridge.syncIfChanged(chat) }
+        .onAppear {
+            chat.unread = false
+            focused = true
+            TerminalBridge.syncIfChanged(chat)
+            /* Claude Code si accende mentre leggi e scrivi: al primo messaggio è già pronto */
+            chat.prewarm()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             chat.unread = false
             TerminalBridge.syncIfChanged(chat)
@@ -1278,7 +1364,6 @@ struct Composer: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !store.picks.isEmpty { PicksBar().padding(.horizontal, 12).padding(.top, 10) }
-            QueueBar(chat: chat)
             if !chat.attachments.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1289,7 +1374,7 @@ struct Composer: View {
                     .padding(.horizontal, 14).padding(.top, 12)
                 }
             }
-            TextField(chat.running ? "Scrivi pure: il messaggio parte appena Claude finisce" :
+            TextField(chat.running ? "Scrivi pure: Claude lo legge al prossimo passo" :
                       chat.attachments.isEmpty ? "Chiedi a Claude… (trascina qui file, cartelle o foto)" : "Cosa deve farci Claude?",
                       text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain)
@@ -1297,6 +1382,7 @@ struct Composer: View {
                 .lineLimit(1...10)
                 .focused(focused)
                 .onSubmit(send)
+                .onChange(of: chat.draft) { _, _ in if !chat.isWarm && !chat.running { chat.prewarm() } }
                 .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 8)
             HStack(spacing: 8) {
                 Button { chat.attachments += Attach.choose() } label: {
@@ -1312,6 +1398,7 @@ struct Composer: View {
                     .help("Il profilo Chrome in cui lavora questa chat")
                     .onChange(of: chat.profile) { old, new in
                         /* la finestra era nel profilo di prima: si chiude, la prossima si apre nel nuovo */
+                        if old != new { chat.prewarm() }
                         guard old != new, !old.isEmpty, chat.window != nil else { return }
                         Task { await store.run("chat-end", ["op": "end", "session": chat.beamSession, "quiet": true]) }
                     }
@@ -1330,7 +1417,7 @@ struct Composer: View {
                             .foregroundStyle(Color.white)
                     }
                     .buttonStyle(.plain)
-                    .help("Metti in coda (Invio): parte appena Claude finisce")
+                    .help("Manda (Invio): Claude lo legge al prossimo passo, come nel Terminale")
                 }
                 if chat.running {
                     Button { chat.stop() } label: {
@@ -1426,6 +1513,7 @@ struct FolderMenu: View {
         .padding(.horizontal, 9).padding(.vertical, 4)
         .background(Capsule().fill(Color.primary.opacity(0.06)))
         .disabled(locked)
+        .onChange(of: chat.cwd) { _, _ in chat.prewarm() }
         .help(locked ? "Claude lavora da \((chat.cwd as NSString).abbreviatingWithTildeInPath): la cartella si sceglie a inizio chat"
                      : "Da quale cartella parte Claude (\((chat.cwd as NSString).abbreviatingWithTildeInPath))")
     }
