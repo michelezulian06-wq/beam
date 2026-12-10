@@ -397,7 +397,14 @@ to fix a value: clear the field with `beam fill <target> ""` first.
 `prompt` stops the page and the command says so: answer with
 `beam dialog accept` or `beam dialog dismiss` (`--text` for a prompt) — it is
 a decision like a save, so ask the person when it confirms a destructive action.
-`beam downloads` shows the last download (saved in ~/Downloads).
+**Downloads** (direct and managed): an action that starts one answers with
+`→ download: <name>`. `beam downloads --wait` waits until it finishes and
+prints the file's full path (in your own Chrome, wherever Chrome saves; in a
+managed profile, ~/Downloads) — then read or move that file as usual.
+
+**Stopped by the person**: "Beam is paused" (the Stop button of the Beam app)
+or "blocked from the profile" means the person stepped in: stop, do not
+retry, ask them.
 
 **Logins**: on a sign-in page, `beam login` fills username and password from
 the macOS Keychain (the person adds them in the Beam app → Credenziali). It

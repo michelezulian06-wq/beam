@@ -152,7 +152,8 @@ async function main(argvIn, io) {
                                             reaches the terminal
         beam dialog accept|dismiss [--text T]
                                             answer a confirm()/prompt() (managed profiles)
-        beam downloads                      the last download of a managed profile
+        beam downloads [--wait [N]]         downloads of this session (else of the browser), with the
+                                            file each one landed in; --wait: until they finish (60 s)
 
       setup
         beam extension                      copy the extension to ~/.beam/extension, to load unpacked
@@ -312,6 +313,10 @@ async function main(argvIn, io) {
         case 'console':
           if (positional[0] && !opts.filter) cmd.filter = positional[0];
           break;
+        case 'downloads':
+          if (cmd.wait === true) cmd.wait = 60;
+          if (cmd.wait != null) cmd.timeout = (Number(cmd.wait) + 10) * 1000;
+          break;
         case 'handoff':
           cmd.reason = positional.join(' ');
           if (opts.timeout != null) { cmd.wait = Number(opts.timeout); delete cmd.timeout; }
@@ -393,6 +398,14 @@ async function main(argvIn, io) {
         return r.ended ? `session ${r.session} ended` + (r.closed != null ? ` · tab ${r.closed} closed` : '')
           : `no session ${r.session}`;
       }
+      if (op === 'downloads') {
+        const l = r.downloads || [];
+        if (!l.length) return 'no downloads yet in this browser';
+        const size = (n) => n == null ? '' : n > 1e6 ? ` ${(n / 1e6).toFixed(1)} MB` : ` ${Math.round(n / 1e3)} kB`;
+        return l.map((d) => `${d.state === 'completed' ? '✓' : d.state === 'canceled' ? '✗' : '…'} ${d.name}${size(d.bytes)}  ` +
+          `${d.state}${d.ago != null ? ', ' + d.ago + ' s ago' : ''}${d.session ? ' · session ' + d.session : ''}` +
+          (d.file ? `\n    ${d.file}` : '')).join('\n') + (r.waiting ? `\n(${r.waiting})` : '');
+      }
       if (op === 'sessions') {
         if (!r.length) return 'no sessions';
         return r.map((s) => `${s.current ? '*' : ' '} ${s.session}${s.profile ? ' @' + s.profile : ''}${s.incognito ? ' (incognito)' : ''}  [${s.tab == null ? '—' : s.tab}]  ${s.title || ''}\n      ${s.url || ''}`).join('\n');
@@ -411,6 +424,8 @@ async function main(argvIn, io) {
               (p.aliases && p.aliases.length ? ` = ${p.aliases.join(', ')}` : '') +
               `  (${p.chrome})${p.open ? ' · open' : ''}` +
               (p.sites && p.sites.length ? `  sites: ${p.sites.join(', ')}` : '') +
+              (p.access === 'block' ? '  BLOCKED (the person does not want Beam here)' : p.access === 'ask' ? '  (asks the person first)' : '') +
+              (p.guard === true ? '  (saves need approval)' : '') +
               (p.sessions && p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '')),
             ...(dir.some((p) => p.isDefault) ? ['* default when no --profile is given and no site rule matches'] : []), '');
         }
@@ -418,6 +433,7 @@ async function main(argvIn, io) {
         if (mng.length) {
           out.push('', 'managed (driven by Beam, real input):');
           out.push(...mng.map((p) => `  ${p.profile}  ${p.state}${p.visible ? ' · visible' : ''}` +
+            (p.access === 'block' ? '  BLOCKED' : p.access === 'ask' ? '  (asks first)' : '') +
             (p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '') + (p.note ? `  — ${p.note}` : '')));
         }
         if (off.length) {
@@ -578,6 +594,9 @@ async function main(argvIn, io) {
       if (e.newFields && e.newFields.length) out.push(`→ new fields: ${e.newFields.join(', ')}`);
       if (e.messagesGone && e.messagesGone.length) out.push(`→ gone: ${e.messagesGone.join(' | ')}`);
       for (const r of e.requests || []) out.push(`→ #${r.n} ${r.method} ${r.status == null ? (r.error || '…') : r.status} ${r.url}`);
+      for (const d of e.downloads || []) {
+        out.push(`→ download: ${d.name} ${d.state === 'completed' ? '→ ' + (d.file || 'done') : '(' + d.state + ': `beam downloads --wait` for the file)'}`);
+      }
       if (e.blocked) out.push(`⚠ ${e.blocked.join(' + ')} on the page: if only the person can get past it, \`beam handoff "<what to do>"\``);
       return out.join('\n');
     }

@@ -9,7 +9,7 @@ APP="build/Beam.app"
 VERSION=$(node -p "require('$ROOT/package.json').version" 2>/dev/null || echo 0.0.0)
 
 rm -rf build && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/beam" build/AppIcon.iconset
-swiftc -O -swift-version 5 -parse-as-library main.swift -o "$APP/Contents/MacOS/Beam"
+swiftc -O -swift-version 5 -parse-as-library main.swift Chat.swift ProfilesUI.swift -o "$APP/Contents/MacOS/Beam"
 
 # icona: quella del plugin, in tutte le misure
 for s in 16 32 128 256 512; do

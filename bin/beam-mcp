@@ -38,7 +38,10 @@ Actions (click, fill, set, do, press, select, check) answer with "→" lines say
 page (new page, messages, invalid fields, values, requests): read them instead of snapping again.
 "⚠ captcha/login/2fa on the page" means only the user can go on: beam_handoff with what to do.
 Diagnosis: beam_state (compact page state), beam_console (JS errors), beam_network (body:n for one
-request in full), beam_cookies (audit:url checks what a site sets before and after consent).`;
+request in full), beam_cookies (audit:url checks what a site sets before and after consent).
+Downloads: an action that starts one says "→ download: <name>"; beam_command ["downloads","--wait"]
+waits for it and gives the file's path on this Mac.
+"Beam is paused" or "blocked from the profile" come from the person, in the Beam app: stop and ask.`;
 
 /* ---------------------------------------------------------------- tools */
 

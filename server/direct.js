@@ -14,19 +14,26 @@
  *
  * Everything else is the managed-profile code: the same agent in an isolated
  * world, real clicks and keys, dialogs, screenshots, network log, tab guard.
- * What differs: Beam never closes the browser, never touches its download
- * settings, and only closes the tabs it opened itself. */
+ * What differs: Beam never closes the browser, never moves its downloads
+ * (they go to the profile's own folder), and only closes the tabs it opened. */
 'use strict';
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { AsyncLocalStorage } = require('async_hooks');
 const { Managed, connect } = require('./managed');
 const { userDataDir, chromeProfiles } = require('./chrome');
 
 const IDLE_MS = Number(process.env.BEAM_MANAGED_IDLE_MS || 10 * 60 * 1000);
 const ALLOW_MS = 60000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* the profile of the command being run, per command: commands overlap (the
+   app lists sessions every few seconds, timeline pictures follow actions),
+   and one shared field let a `sessions` in flight point an `open` at no profile */
+const running = new AsyncLocalStorage();
 
 class Direct extends Managed {
   constructor(home, port) {
@@ -37,7 +44,7 @@ class Direct extends Managed {
     this.waiting = false;       // the Allow dialog is up in Chrome
     this.contexts = new Map();  // profile dir -> browserContextId
     this.marks = new Map();     // marker nonce -> profile dir
-    this.dir = null;            // the profile of the command being run
+    this.dir = null;            // fallback outside a command; see `get dir`
     this.lastError = null;
   }
 
@@ -100,8 +107,21 @@ class Direct extends Managed {
     });
     /* a profile whose last window closes loses its context */
     b.on('Target.targetDestroyed', () => {});
+    /* downloads go where the profile sends them anyway; Beam asks Chrome
+       for the events, so `beam downloads` can say where a file went */
+    this.watchDownloads(b, false);
+    await this.downloadEvents(b, null, 'Default');
     this.b = b;
     return b;
+  }
+
+  /* "default" over DevTools leaves the file half-saved, waiting; "allow"
+     saves it, in the folder the profile already uses (its Preferences, else
+     ~/Downloads). While Beam is connected Chrome does not ask where to save. */
+  async downloadEvents(b, ctx, dir) {
+    const p = { behavior: 'allow', downloadPath: downloadDir(dir), eventsEnabled: true };
+    if (ctx) p.browserContextId = ctx;
+    try { await b.call('Browser.setDownloadBehavior', p); } catch (e) {}
   }
 
   disconnect() {
@@ -157,6 +177,7 @@ class Direct extends Managed {
     this.marks.delete(nonce);
     if (!hit) throw new Error('Chrome did not open the profile ' + dir);
     this.contexts.set(dir, hit.browserContextId);
+    await this.downloadEvents(b, hit.browserContextId, dir);
     /* the marker's window is only a probe */
     if (keep) this.probe = hit.targetId;
     else { try { await b.call('Target.closeTarget', { targetId: hit.targetId }); } catch (e) {} }
@@ -240,10 +261,16 @@ class Direct extends Managed {
     return s;
   }
 
+  get dir() { const d = running.getStore(); return d !== undefined ? d.dir : this._dir; }
+  set dir(v) { this._dir = v; }
+
   /* `dir` is the Chrome profile directory the hub routed the command to */
   async dispatch(dir, cmd) {
+    return running.run({ dir }, () => this.dispatchIn(dir, cmd));
+  }
+
+  async dispatchIn(dir, cmd) {
     const b = await this.browser();
-    this.dir = dir;
     const sname = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
 
     if (cmd.op === 'tabs') {
@@ -294,7 +321,6 @@ class Direct extends Managed {
       }
       return rows;
     }
-    if (cmd.op === 'downloads') throw new Error('in your own Chrome, downloads go where Chrome puts them (usually ~/Downloads)');
     if (cmd.op === 'ping') {
       return { pong: true, direct: true, browser: (await b.call('Browser.getVersion', {})).product, profile: dir };
     }
@@ -320,6 +346,15 @@ class Direct extends Managed {
     }
     return r;
   }
+}
+
+function downloadDir(dir) {
+  try {
+    const prefs = JSON.parse(fs.readFileSync(path.join(userDataDir(), dir || 'Default', 'Preferences'), 'utf8'));
+    const d = prefs.download && prefs.download.default_directory;
+    if (d && fs.existsSync(d)) return d;
+  } catch (e) {}
+  return path.join(os.homedir(), 'Downloads');
 }
 
 function profileName(dir) {

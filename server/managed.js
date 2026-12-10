@@ -237,21 +237,83 @@ class Managed {
         behavior: 'allowAndName', downloadPath: path.join(os.homedir(), 'Downloads'), eventsEnabled: true
       });
     } catch (e) {}
-    b.on('Browser.downloadWillBegin', (p) => { b.lastDownload = { name: p.suggestedFilename, url: p.url, state: 'started' }; });
-    b.on('Browser.downloadProgress', (p) => {
-      if (b.lastDownload && p.state !== 'inProgress') {
-        b.lastDownload.state = p.state;
-        if (p.state === 'completed') {
-          /* allowAndName saves under the guid: give the file its own name back */
-          const from = path.join(os.homedir(), 'Downloads', p.guid);
-          let to = path.join(os.homedir(), 'Downloads', b.lastDownload.name || p.guid);
-          if (fs.existsSync(to)) to = to.replace(/(\.[^.]*)?$/, '-' + Date.now() + '$1');
-          try { fs.renameSync(from, to); b.lastDownload.file = to; } catch (e) { b.lastDownload.file = from; }
-        }
-      }
-    });
+    this.watchDownloads(b, true);
     this.live.set(name, b);
     return b;
+  }
+
+  /* Every download of this browser, newest last (at most 30): which session's
+     tab started it, its state, and the file it ended up in. `renamed`: the
+     browser saves under the guid (allowAndName, managed profiles) and Beam
+     gives the file its name back; otherwise Chrome names it as it always
+     does and the path comes from the event, or from ~/Downloads. */
+  watchDownloads(b, renamed) {
+    b.downloads = [];
+    const dl = path.join(os.homedir(), 'Downloads');
+    b.on('Browser.downloadWillBegin', (p) => {
+      const owner = b.sessions ? [...b.sessions].find(([, s]) => s.targetId === p.frameId) : null;
+      const rec = { guid: p.guid, name: p.suggestedFilename, url: String(p.url || '').slice(0, 300), state: 'started',
+        t: Date.now(), session: owner ? owner[0] : null, profile: owner && owner[1].dir ? owner[1].dir : b.name };
+      b.downloads.push(rec);
+      if (b.downloads.length > 30) b.downloads.shift();
+    });
+    b.on('Browser.downloadProgress', (p) => {
+      const rec = b.downloads.find((d) => d.guid === p.guid);
+      if (!rec) return;
+      if (p.totalBytes) rec.bytes = p.totalBytes;
+      if (p.state === 'inProgress') { rec.state = 'inProgress'; return; }
+      rec.state = p.state;
+      rec.ms = Date.now() - rec.t;
+      if (p.state === 'completed') {
+        if (renamed) {
+          const from = path.join(dl, p.guid);
+          let to = path.join(dl, rec.name || p.guid);
+          if (fs.existsSync(to)) to = to.replace(/(\.[^.]*)?$/, '-' + Date.now() + '$1');
+          try { fs.renameSync(from, to); rec.file = to; } catch (e) { rec.file = from; }
+        } else {
+          rec.file = p.filePath || findDownload(dl, rec.name, rec.t);
+        }
+      }
+      if (this.onDownload && rec.state !== 'inProgress') { try { this.onDownload(rec); } catch (e) {} }
+    });
+  }
+
+  /* `beam downloads [--wait N]`: this session's downloads (all, if it has
+     none), newest first. --wait: until nothing is downloading and one has
+     ended in the last minute, or N seconds have gone by. */
+  async downloads(b, sname, cmd) {
+    const list = () => {
+      const all = b.downloads || [];
+      const mine = all.filter((d) => d.session === sname);
+      return (mine.length ? mine : all).slice().reverse();
+    };
+    const wait = Number(cmd.wait) || 0;
+    const t0 = Date.now();
+    const busy = (l) => l.some((d) => d.state === 'started' || d.state === 'inProgress');
+    const recent = (l) => l.some((d) => d.state !== 'started' && d.state !== 'inProgress' && d.t >= t0 - 60000);
+    while (wait && Date.now() - t0 < wait * 1000) {
+      const l = list();
+      if (!busy(l) && recent(l)) break;
+      await sleep(250);
+    }
+    const l = list().slice(0, Number(cmd.max) || 10);
+    return { downloads: l.map((d) => ({ name: d.name, state: d.state, file: d.file, bytes: d.bytes, url: d.url,
+      session: d.session, ago: Math.round((Date.now() - d.t) / 1000) })),
+      waiting: wait && busy(l) ? 'still downloading after ' + wait + ' s' : undefined };
+  }
+
+  /* A small picture of the session's tab, for the Beam app's timeline: the
+     visible part of the page, about 640 px wide. Never while a dialog is up
+     (the capture would wait for it). */
+  async thumb(b, s) {
+    if (!s || s.dialog) return null;
+    const m = await b.call('Page.getLayoutMetrics', {}, s.sid);
+    const vp = m.cssVisualViewport || m.visualViewport || {};
+    const w = vp.clientWidth || 1200, h = vp.clientHeight || 800;
+    const scale = Math.min(1, 640 / w);
+    const { data } = await b.call('Page.captureScreenshot', { format: 'jpeg', quality: 55, captureBeyondViewport: false,
+      clip: { x: vp.pageX || 0, y: vp.pageY || 0, width: w, height: h, scale } }, s.sid);
+    return Object.assign({ jpeg: data }, await this.info(b, s));
   }
 
   tabNo(b, targetId) {
@@ -603,6 +665,11 @@ class Managed {
         const later = await this.state(b, s);
         if (later) changes = kit.diffState(before, later);
       }
+      const dls = (b.downloads || []).filter((d) => d.t >= t0 - 50);
+      if (changes && dls.length) {
+        changes.downloads = dls.map((d) => ({ name: d.name, state: d.state, file: d.file }));
+        delete changes.nothing;
+      }
       if (changes && s.net) {
         const reqs = [...s.net.values()].filter((r) => r.n > netFrom && (r.type === 'xmlhttprequest' || r.type === 'main_frame' ||
           r.method !== 'GET' || r.error || (r.status && r.status >= 400)));
@@ -872,6 +939,8 @@ class Managed {
     b.lastUsed = Date.now();
     const sname = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
     const s0 = b.sessions.get(sname);
+    /* the app's timeline picture is not a use of the tab */
+    if (cmd.op === 'thumb') return s0 ? this.thumb(b, s0) : null;
     if (s0) { s0.lastUsed = Date.now(); s0.lastCmd = Date.now(); }
 
     switch (cmd.op) {
@@ -963,7 +1032,7 @@ class Managed {
         return { dialog: d.type, message: d.message, [accept ? 'accepted' : 'dismissed']: true };
       }
       case 'downloads':
-        return b.lastDownload || { download: null };
+        return this.downloads(b, sname, cmd);
       case 'shot': return this.shot(b, await this.session(b, sname), cmd);
       case 'click': case 'press': {
         const s = await this.session(b, sname);
@@ -1052,6 +1121,24 @@ function drawMarks(boxes) {
     ' l.style.cssText = "position:absolute;left:-2px;top:-16px;background:#e5484d;color:#fff;font:600 11px/14px -apple-system,sans-serif;padding:0 3px;border-radius:3px";' +
     ' r.appendChild(l); root.appendChild(r); }' +
     '(document.body || document.documentElement).appendChild(root); return b.length; })()';
+}
+
+/* Chrome named the file itself (direct mode, the person's own settings):
+   the newest file in the downloads folder with that name, or with Chrome's
+   " (1)" ending, written after the download began */
+function findDownload(dir, name, since) {
+  if (!name) return undefined;
+  const ext = path.extname(name), base = name.slice(0, name.length - ext.length);
+  let best = null;
+  try {
+    for (const f of fs.readdirSync(dir)) {
+      if (f !== name && !(f.startsWith(base + ' (') && f.endsWith(')' + ext))) continue;
+      const st = fs.statSync(path.join(dir, f));
+      if (st.mtimeMs < since - 2000) continue;
+      if (!best || st.mtimeMs > best.t) best = { f: path.join(dir, f), t: st.mtimeMs };
+    }
+  } catch (e) {}
+  return best ? best.f : undefined;
 }
 
 async function download(url, name, mime) {

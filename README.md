@@ -253,13 +253,29 @@ bash app/build.sh        # → /Applications/Beam.app
   Chrome or hub start, and shows its "controlled by automated software" bar
   while connected. A profile is told apart by opening a marker page of the
   hub in it; `profileMap` gives Beam names to Chrome profiles.
-- **Profiles**: your Chrome profiles (connected or not: `--profile <name>`
+- **Ask**: write to Claude from the app, with the profile picked from a
+  menu. Each message runs `claude -p` (Claude Code, headless, with this
+  plugin) and streams back its text and every Beam step; the next message
+  continues the conversation. Each chat has its own Chrome window
+  (`BEAM_SESSION`). A "beam command" mode runs a `beam` line directly. Also
+  from the menu bar.
+- **Stop**: one button (window, menu bar, or ⌃⌥⌘P from any app) pauses Beam:
+  every command that would touch a page is refused, pending approvals too,
+  until you resume.
+- **Profiles** as cards — Google account picture, colour, open or not,
+  default — and per profile: Claude **free / asks first / blocked**, approvals
+  before saving (always / never / as the global switch), the **sites** that
+  open there, other names. Your Chrome profiles (connected or not: `--profile <name>`
   opens Chrome on one by itself), and **managed profiles** — Chrome instances
   Beam starts with their own user-data-dir and drives over DevTools, headless,
   with real clicks and keys, dialogs and downloads, no extension. Log in to
   one once with **Login…**, then **Done**.
-- **Sessions** of every agent, with Show / Close; the **activity log** of
-  every command (targets and urls, never typed values).
+- **Sessions** of every agent, with Show / Close; the **timeline** of
+  every command (targets and urls, never typed values) with a small picture
+  of the page after each action (in memory, the last 150; `thumbs: false`
+  turns it off) and finished downloads with their file.
+- **Downloads** (direct and managed): an action that starts one says
+  `→ download: <name>`; `beam downloads --wait` gives the file's path.
 - **Approvals**: with "Ask before saving" on, a click on Save / Update /
   Publish / Send / Delete / Pay waits for you, in the window, the menu bar or
   the notification.
@@ -270,7 +286,9 @@ bash app/build.sh        # → /Applications/Beam.app
 Settings live in `~/.beam/config.json` (the hub reads it too):
 `direct` (default on), `defaultProfile`, `guard`, `approvalTimeout`, `autoLaunch`, `profileMap`
 (`{"michele": "Profile 1"}` when a Beam panel name differs from the Chrome
-profile's), `nodePath`. Managed profiles need Node 22+.
+profile's), `sites` (`{"search.google.com": "Profile 1"}`), `access`
+(`{"Profile 3": "block", "managed:seo": "ask"}`), `profileGuard`
+(`{"Default": true}`), `thumbs`, `nodePath`. Managed profiles need Node 22+.
 
 ## How it is built
 
@@ -283,7 +301,7 @@ profile's), `nodePath`. Managed profiles need Node 22+.
 | direct mode | `server/direct.js` | the person's own Chrome over DevTools, every profile, no extension |
 | managed profiles | `server/managed.js` | starts Chrome on its own profile and drives it over DevTools with the same agent |
 | Chrome profiles | `server/chrome.js` | reads Chrome's Local State, opens a profile |
-| Mac app | `app/main.swift` · `app/build.sh` | dashboard, approvals, Keychain credentials |
+| Mac app | `app/main.swift` · `app/ProfilesUI.swift` · `app/Chat.swift` · `app/build.sh` | dashboard, chat, profiles and permissions, approvals, Keychain credentials |
 | service worker | `extension/background.js` | holds the socket, manages tabs, injects the agent |
 | agent | `extension/agent.js` | lives in the isolated world: reads the structure, acts on the DOM |
 | page shim | `extension/shim.js` | MAIN world: TinyMCE / jQuery / Select2, reached from the agent via the DOM |

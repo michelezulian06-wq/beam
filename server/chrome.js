@@ -39,11 +39,20 @@ function chromeProfiles() {
   try {
     const ls = JSON.parse(fs.readFileSync(path.join(userDataDir(), 'Local State'), 'utf8'));
     const cache = (ls.profile && ls.profile.info_cache) || {};
-    return Object.keys(cache).map((dir) => ({
-      dir,
-      name: String(cache[dir].name || dir),
-      user: String(cache[dir].user_name || '')
-    })).sort((a, b) => a.dir.localeCompare(b.dir, 'en', { numeric: true }));
+    return Object.keys(cache).map((dir) => {
+      const c = cache[dir];
+      /* the Google account picture Chrome keeps in the profile, and the
+         profile's colour (a signed ARGB int) — for the Beam app's cards */
+      const pic = c.gaia_picture_file_name ? path.join(userDataDir(), dir, String(c.gaia_picture_file_name)) : '';
+      const argb = Number(c.profile_highlight_color != null ? c.profile_highlight_color : c.default_avatar_fill_color);
+      return {
+        dir,
+        name: String(c.name || dir),
+        user: String(c.user_name || ''),
+        picture: pic && fs.existsSync(pic) ? pic : undefined,
+        color: Number.isFinite(argb) ? '#' + ((argb >>> 0) & 0xffffff).toString(16).padStart(6, '0') : undefined
+      };
+    }).sort((a, b) => a.dir.localeCompare(b.dir, 'en', { numeric: true }));
   } catch (e) { return []; }
 }
 

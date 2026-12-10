@@ -38,9 +38,29 @@ const PAGE = `<!doctype html><title>start</title>
 </form>
 <button id=save onclick="document.title='saved:' + event.isTrusted">Salva</button>
 <button id=del onclick="document.title = confirm('Eliminare davvero?') ? 'deleted' : 'kept'">Elimina</button>
+<a id=dl href="/file.txt">Scarica il file</a>
 <script>document.getElementById('nome').addEventListener('keydown', e => { window.lastKey = e.key + ':' + e.isTrusted; });</script>`;
 
-const site = http.createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGE); });
+/* the download lands in the real ~/Downloads (managed profiles save there): a
+   name of its own, removed at the end */
+const DL_NAME = 'beam-test-' + process.pid + '.txt';
+const site = http.createServer((req, res) => {
+  if (req.url === '/file.txt') {
+    res.writeHead(200, { 'content-type': 'text/plain', 'content-disposition': 'attachment; filename="' + DL_NAME + '"' });
+    return res.end('ciao dal test\n');
+  }
+  res.writeHead(200, { 'content-type': 'text/html' }); res.end(PAGE);
+});
+
+function raw(pathname) {
+  return new Promise((resolve) => {
+    http.get({ host: '127.0.0.1', port: PORT, path: pathname, headers: { 'x-beam-token': TOKEN() } }, (res) => {
+      const parts = [];
+      res.on('data', (c) => parts.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, type: res.headers['content-type'], body: Buffer.concat(parts) }));
+    }).on('error', () => resolve(null));
+  });
+}
 
 function beam(args) {
   return new Promise((resolve) => {
@@ -152,6 +172,59 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   const st = await hub('/state', null);
   ok('/state carries the activity log, with no typed values', st && st.events.length > 5 &&
     !JSON.stringify(st.events).includes('Ciao mondo'), st && JSON.stringify(st.events.slice(-3)));
+
+  /* downloads: the click says so, `downloads --wait` gives the file */
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ guard: false }));
+  r = await beam(['click', 'text=Scarica il file']);
+  ok('a click that downloads says → download', /→ download: beam-test-/.test(r.out), r.out);
+  r = await beam(['downloads', '--wait', '20']);
+  const dlFile = (/(\/\S*beam-test-\d+[^\s]*\.txt)/.exec(r.out) || [])[1];
+  ok('downloads --wait gives the finished file', /✓ beam-test-/.test(r.out) && dlFile && fs.existsSync(dlFile) &&
+    fs.readFileSync(dlFile, 'utf8').includes('ciao dal test'), r.out);
+  if (dlFile) { try { fs.unlinkSync(dlFile); } catch (e) {} }
+  let stD = await hub('/state', null);
+  ok('the download is in the activity log, with its file', stD && stD.events.some((e) => e.op === 'download' && e.file), stD && JSON.stringify(stD.events.slice(-2)));
+
+  /* timeline pictures, taken after the answer */
+  await beam(['nav', url]);
+  await new Promise((res) => setTimeout(res, 1500));
+  stD = await hub('/state', null);
+  const pic = stD && stD.events.slice().reverse().find((e) => e.thumb);
+  const img = pic && await raw('/thumb/' + pic.n);
+  ok('an action leaves a picture for the timeline', img && img.status === 200 && img.type === 'image/jpeg' && img.body.length > 500 &&
+    img.body[0] === 0xff && img.body[1] === 0xd8, pic ? img && img.status : 'no event with a picture');
+
+  /* pause: only the app sets it, and it stops every page command */
+  let pz = await hub('/pause', { on: true });
+  ok('the CLI cannot pause Beam', pz && pz.ok === false, JSON.stringify(pz));
+  pz = await hub('/pause', { on: true }, { 'x-beam-app': '1' });
+  r = await beam(['snap']);
+  ok('paused: commands are refused', pz && pz.paused === true && r.code !== 0 && /paused/.test(r.out), r.out);
+  await hub('/pause', { on: false }, { 'x-beam-app': '1' });
+  r = await beam(['snap']);
+  ok('resumed: commands go through', r.code === 0, r.out);
+
+  /* a profile the person blocked, then one that asks first */
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ access: { 'managed:t1': 'block' } }));
+  r = await beam(['snap']);
+  ok('a blocked profile refuses commands', r.code !== 0 && /blocked Beam from the profile/.test(r.out), r.out);
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({ access: { 'managed:t1': 'ask' } }));
+  poll = setInterval(() => hub('/state', null, { 'x-beam-app': '1' }), 300);
+  await hub('/state', null, { 'x-beam-app': '1' });
+  const asking = beam(['snap']);
+  approval = null;
+  for (let i = 0; i < 50 && !approval; i++) {
+    await new Promise((res) => setTimeout(res, 200));
+    const s2 = await hub('/state', null, { 'x-beam-app': '1' });
+    approval = s2 && s2.approvals && s2.approvals[0];
+  }
+  ok('a profile that asks first waits for the person', approval && approval.kind === 'access', JSON.stringify(approval));
+  if (approval) await hub('/approve', { id: approval.id, allow: true });
+  r = await asking;
+  const again = await beam(['snap']);
+  ok('allowed once: the session goes on without asking again', r.code === 0 && again.code === 0, r.out + again.out);
+  clearInterval(poll);
+  fs.writeFileSync(path.join(HOME, 'config.json'), JSON.stringify({}));
 
   r = await beam(['end']);
   ok('beam end closes the session', /session mt ended/.test(r.out), r.out);

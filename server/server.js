@@ -46,6 +46,16 @@ let seq = 0;
 const managed = new Managed(HOME);
 const direct = new Direct(HOME, PORT);
 
+/* a download that ended shows up in the app's timeline, with its file */
+function downloadEvent(rec) {
+  events.push({ n: ++evSeq, t: Date.now(), session: rec.session || '—', profile: profileName(rec.profile || '') || '',
+    op: 'download', what: String(rec.name || '').slice(0, 200), status: rec.state === 'completed' ? 'ok' : 'error',
+    ms: rec.ms, file: rec.file, error: rec.state === 'completed' ? undefined : 'download ' + rec.state });
+  if (events.length > 500) events.splice(0, events.length - 500);
+}
+managed.onDownload = downloadEvent;
+direct.onDownload = downloadEvent;
+
 /* direct mode: the person's own Chrome over DevTools, when they turned
    remote debugging on in it; "direct": false in config.json turns it off */
 const useDirect = () => config().direct !== false && direct.available();
@@ -127,6 +137,93 @@ function logEnd(ev, out) {
   }
 }
 
+/* -------------------------------------------------------- timeline pictures */
+
+/* After an action that can change the page, a small picture of the tab for
+   the app's timeline (direct and managed modes; "thumbs": false in
+   config.json turns it off). Taken after the answer has gone back, so it
+   costs the agent nothing; kept in memory only, the last 150. */
+const THUMB_OPS = new Set(['open', 'nav', 'reload', 'back', 'forward', 'click', 'press', 'fill', 'set', 'do', 'select',
+  'check', 'upload', 'drop', 'drag', 'login', 'handoff', 'dialog', 'viewport']);
+const thumbs = new Map();   // event n -> jpeg Buffer
+const evRoute = new WeakMap();
+
+function takeThumb(ev, cmd) {
+  const r = evRoute.get(ev);
+  if (!r || r.conn || !THUMB_OPS.has(ev.op) || config().thumbs === false) return;
+  setTimeout(async () => {
+    const x = await sendTo(r, { op: 'thumb', session: cmd.session }, 5000);
+    if (!x.ok || !x.result || !x.result.jpeg) return;
+    thumbs.set(ev.n, Buffer.from(x.result.jpeg, 'base64'));
+    ev.thumb = true;
+    if (!ev.url && x.result.url) ev.url = String(x.result.url).slice(0, 300);
+    if (!ev.title && x.result.title) ev.title = String(x.result.title).slice(0, 120);
+    for (const k of thumbs.keys()) { if (thumbs.size <= 150) break; thumbs.delete(k); }
+  }, 150);
+}
+
+/* ------------------------------------------------------------------ pause */
+
+/* The app's "Ferma" (button, menu bar, ⌃⌥⌘P): until the person resumes,
+   every command that would touch a page is refused, and whatever is waiting
+   for an approval is refused too. Only the app sets it. */
+let paused = null;          // { since } while paused
+const PAUSE_FREE = new Set(['profiles', 'sessions', 'end', 'ping', 'downloads']);
+const PAUSED_MSG = 'Beam is paused: the person pressed Stop in the Beam app. Stop here, do not retry, and ask them what to do';
+
+function setPaused(on) {
+  if (on && !paused) {
+    paused = { since: Date.now() };
+    for (const a of approvals.values()) a.resolve(false);
+  } else if (!on) paused = null;
+  return { paused: !!paused };
+}
+
+/* ---------------------------------------------------- per-profile permissions */
+
+/* config.json "access": { "<Chrome dir> | managed:<name>": "allow" | "ask" | "block" }
+   and "profileGuard": { same keys: true | false } (save/publish approvals for
+   that profile, whatever the global switch says). Set from the app's Profiles. */
+const allowedSessions = new Set();  // "<key>|<session>" the person let in
+
+function policyKey(r) {
+  if (r.direct) return r.direct;
+  if (r.managed) return 'managed:' + r.managed;
+  return null;
+}
+
+async function access(r, cmd, ev) {
+  const key = policyKey(r);
+  if (!key || cmd.op === 'end' || cmd.op === 'sessions') return null;
+  const mode = ((config().access || {})[key]) || 'allow';
+  const who = routeLabel(r);
+  if (mode === 'block') {
+    return { ok: false, error: 'the person blocked Beam from the profile "' + who + '" in the Beam app: use another profile, or ask them' };
+  }
+  if (mode !== 'ask') return null;
+  const session = cmd.session || 'default';
+  if (allowedSessions.has(key + '|' + session)) return null;
+  if (Date.now() - appSeen > 10000) {
+    return { ok: false, error: 'the profile "' + who + '" asks the person first, and the Beam app is not running: open it, or use another profile' };
+  }
+  const wait = Number(config().approvalTimeout || 180);
+  const a = { id: ++apSeq, t: Date.now(), kind: 'access', session, profile: who, op: cmd.op,
+    label: who, what: ev ? ev.what : '', url: cmd.url ? String(cmd.url).slice(0, 200) : undefined };
+  if (ev) ev.status = 'waiting';
+  const verdict = await new Promise((resolve) => {
+    a.resolve = resolve;
+    a.timer = setTimeout(() => resolve(null), wait * 1000);
+    approvals.set(a.id, a);
+  });
+  approvals.delete(a.id);
+  clearTimeout(a.timer);
+  if (ev) ev.status = 'running';
+  if (verdict === true) { allowedSessions.add(key + '|' + session); return null; }
+  return { ok: false, error: verdict === false
+    ? 'the person did not let Beam use the profile "' + who + '": do not retry, ask them which profile to use'
+    : 'no answer within ' + wait + ' s to use the profile "' + who + '"' };
+}
+
 /* ------------------------------------------------------------- approvals */
 
 /* With the guard on, a click whose target reads like a save, a publish, a
@@ -187,7 +284,9 @@ async function targetLabel(r, cmd, target, frame) {
 
 async function guard(r, cmd, ev) {
   const cfg = config();
-  if (!cfg.guard) return null;
+  const key = policyKey(r);
+  const own = key && cfg.profileGuard && typeof cfg.profileGuard[key] === 'boolean' ? cfg.profileGuard[key] : null;
+  if (!(own != null ? own : cfg.guard)) return null;
   const steps = cmd.op === 'do' ? (cmd.steps || []) : [cmd];
   let hit = null;
   for (const st of steps) {
@@ -677,8 +776,9 @@ function allProfiles() {
   for (const cp of chromeProfiles()) {
     const mine = rows.find((p) => !p.managed && !p.chrome && resolveProfile(p.profile, cfg) &&
       resolveProfile(p.profile, cfg).dir === cp.dir);
-    if (mine) { mine.chrome = cp.dir; continue; }
-    rows.push({ profile: cp.name, id: cp.dir, chrome: cp.dir, connected: false, sessions: [] });
+    if (mine) { Object.assign(mine, { chrome: cp.dir, user: cp.user, picture: cp.picture, color: cp.color }); continue; }
+    rows.push({ profile: cp.name, id: cp.dir, chrome: cp.dir, connected: false, sessions: [],
+      user: cp.user, picture: cp.picture, color: cp.color });
   }
   /* the names config.json gives each profile, which one is the default,
      and the sites that go to it */
@@ -701,6 +801,15 @@ function allProfiles() {
     }
   }
   for (const m of managed.list()) rows.push(m);
+  /* what the person allowed in the app */
+  const acc = cfg.access || {}, pg = cfg.profileGuard || {};
+  for (const row of rows) {
+    const key = row.managed ? 'managed:' + row.profile : row.chrome;
+    if (!key) continue;
+    if (acc[key] && acc[key] !== 'allow') row.access = acc[key];
+    if (typeof pg[key] === 'boolean') row.guard = pg[key];
+    if (row.managed) row.sites = Object.keys(cfg.sites || {}).filter((h) => String(cfg.sites[h]) === row.profile);
+  }
   return rows;
 }
 
@@ -776,13 +885,21 @@ async function dispatch(cmd) {
   const quiet = !!cmd.quiet;
   delete cmd.quiet;
   const ev = quiet ? null : logStart(cmd);
+  const session = cmd.session;
   const out = await dispatchInner(cmd, ev);
-  if (ev) logEnd(ev, out);
+  if (ev) {
+    logEnd(ev, out);
+    if (out && out.ok) takeThumb(ev, { session });
+  }
   return out;
 }
 
 async function dispatchInner(cmd, ev) {
   const timeoutMs = cmd.timeout || 30000;
+  if (paused && !PAUSE_FREE.has(cmd.op) && !(cmd.op === 'managed' && (cmd.action || 'list') === 'list') &&
+      !(cmd.op === 'chrome' && !cmd.name) && !(cmd.op === 'direct' && (cmd.action || 'status') === 'status')) {
+    return { ok: false, error: PAUSED_MSG };
+  }
   const own = await hubOp(cmd);
   if (own) return own;
   const explicit = cmd.profile != null && cmd.profile !== '' && cmd.profile !== true;
@@ -790,7 +907,10 @@ async function dispatchInner(cmd, ev) {
   if (cmd.op === 'sessions' && !explicit && sources > 1) return sessionsEverywhere(cmd, timeoutMs);
   const r = await route(cmd);
   if (!r.conn && !r.managed && !r.direct) return { ok: false, error: r.error };
-  if (ev) ev.profile = routeLabel(r);
+  if (ev) { ev.profile = routeLabel(r); evRoute.set(ev, r); }
+  const denied = await access(r, cmd, ev);
+  if (denied) return denied;
+  if (paused) return { ok: false, error: PAUSED_MSG };
   if (cmd.op === 'login') return login(r, cmd, timeoutMs);
   if (cmd.op === 'handoff') return handoff(r, cmd, ev);
   /* what only the DevTools modes can do */
@@ -800,9 +920,14 @@ async function dispatchInner(cmd, ev) {
   }
   const held = await guard(r, cmd, ev);
   if (held) return held;
+  if (paused) return { ok: false, error: PAUSED_MSG };
   const out = await sendTo(r, cmd, timeoutMs);
   cacheRefs(r, cmd, out);
-  if (cmd.op === 'end') bound.delete(cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default');
+  if (cmd.op === 'end') {
+    const sn = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
+    bound.delete(sn);
+    for (const k of allowedSessions) if (k.endsWith('|' + sn)) allowedSessions.delete(k);
+  }
   return out;
 }
 
@@ -839,10 +964,18 @@ const server = http.createServer((req, res) => {
         kind: a.kind, url: a.url })),
       events: events.slice(-300),
       direct: Object.assign(direct.status(), { enabled: config().direct !== false }),
+      paused: paused ? paused.since : null,
       config: config()
     });
   }
-  const route = req.url === '/approve' ? 'approve' : req.url === '/cmd' ? 'cmd' : null;
+  const tm = req.method === 'GET' && /^\/thumb\/(\d+)$/.exec(req.url);
+  if (tm) {
+    const img = thumbs.get(Number(tm[1]));
+    if (!img) return json(res, 404, { ok: false, error: 'no picture' });
+    res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': img.length, 'cache-control': 'no-store' });
+    return res.end(img);
+  }
+  const route = req.url === '/approve' ? 'approve' : req.url === '/cmd' ? 'cmd' : req.url === '/pause' ? 'pause' : null;
   if (req.method !== 'POST' || !route) return json(res, 404, { ok: false, error: 'not found' });
 
   let body = '';
@@ -850,6 +983,11 @@ const server = http.createServer((req, res) => {
   req.on('end', async () => {
     let cmd;
     try { cmd = JSON.parse(body); } catch (e) { return json(res, 400, { ok: false, error: 'invalid json' }); }
+    if (route === 'pause') {
+      /* only the app: the CLI never sends this header */
+      if (!req.headers['x-beam-app']) return json(res, 403, { ok: false, error: 'only the Beam app can pause or resume Beam' });
+      return json(res, 200, Object.assign({ ok: true }, setPaused(cmd.on !== false)));
+    }
     if (route === 'approve') {
       const a = approvals.get(Number(cmd.id));
       if (!a) return json(res, 404, { ok: false, error: 'no such approval (it may have timed out)' });
