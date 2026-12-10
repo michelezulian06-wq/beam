@@ -129,11 +129,16 @@ class Direct extends Managed {
   /* the hub serves the marker page: /beam-mark/<nonce> */
   markerUrl(nonce) { return 'http://127.0.0.1:' + this.port + '/beam-mark/' + nonce; }
 
-  async context(b, dir) {
+  /* `keep`: leave the marker tab open and hand back its id in this.probe, so
+     the caller can open its own window before the profile's last window
+     closes (Chrome unloads a profile, and drops its context, soon after) */
+  async context(b, dir, keep) {
     const have = this.contexts.get(dir);
     if (have) {
       const { targetInfos } = await b.call('Target.getTargets', {});
-      if (targetInfos.some((t) => t.browserContextId === have)) return have;
+      /* a page, not a leftover worker: workers outlive the profile's last
+         window for a few seconds, and createTarget then fails on the context */
+      if (targetInfos.some((t) => t.browserContextId === have && t.type === 'page')) return have;
       this.contexts.delete(dir);
     }
     const nonce = crypto.randomBytes(8).toString('hex');
@@ -153,8 +158,34 @@ class Direct extends Managed {
     if (!hit) throw new Error('Chrome did not open the profile ' + dir);
     this.contexts.set(dir, hit.browserContextId);
     /* the marker's window is only a probe */
-    try { await b.call('Target.closeTarget', { targetId: hit.targetId }); } catch (e) {}
+    if (keep) this.probe = hit.targetId;
+    else { try { await b.call('Target.closeTarget', { targetId: hit.targetId }); } catch (e) {} }
     return hit.browserContextId;
+  }
+
+  async dropProbe(b) {
+    const t = this.probe;
+    this.probe = null;
+    if (t) { try { await b.call('Target.closeTarget', { targetId: t }); } catch (e) {} }
+  }
+
+  /* a window of its own in the profile `dir`. The context id Beam remembers
+     can be stale (the person closed that profile's last window, or `beam end`
+     did): then the profile is looked up again and the window retried once. */
+  async newWindow(b, dir) {
+    for (let attempt = 0; ; attempt++) {
+      const ctx = await this.context(b, dir, true);
+      try {
+        const { targetId } = await b.call('Target.createTarget',
+          { url: 'about:blank', browserContextId: ctx, newWindow: true, background: true });
+        await this.dropProbe(b);
+        return targetId;
+      } catch (e) {
+        await this.dropProbe(b);
+        if (attempt || !/browser context/i.test(String(e && e.message || e))) throw e;
+        this.contexts.delete(dir);
+      }
+    }
   }
 
   /* ---------------------------------------------------- managed overrides */
@@ -176,20 +207,31 @@ class Direct extends Managed {
       b.sessions.delete(name);
       s = null;
     }
-    if (s && !opts.fresh) {
+    /* --new / --window: a fresh window; the session's old one is closed
+       (only if Beam opened it), so no window is left behind unowned */
+    if (s && opts.fresh) {
+      if (s.own) { try { await b.call('Target.closeTarget', { targetId: s.targetId }); } catch (e) {} }
+      if (s.incognito && s.context) {
+        /* a new window in the same Incognito cookie jar */
+        const { targetId } = await b.call('Target.createTarget',
+          { url: 'about:blank', browserContextId: s.context, newWindow: true, background: true });
+        s = Object.assign({}, s, { targetId, own: true, lastUsed: Date.now() });
+        await this.attach(b, s);
+        b.sessions.set(name, s);
+      } else { b.sessions.delete(name); s = null; }
+    } else if (s) {
       const { targetInfos } = await b.call('Target.getTargets', {});
       if (!targetInfos.some((t) => t.targetId === s.targetId)) { b.sessions.delete(name); s = null; }
     }
     if (!s) {
-      let ctx, incog = null;
+      let targetId, incog = null;
       if (opts.incognito) {
         ({ browserContextId: incog } = await b.call('Target.createBrowserContext', { disposeOnDetach: false }));
-        ctx = incog;
+        ({ targetId } = await b.call('Target.createTarget',
+          { url: 'about:blank', browserContextId: incog, newWindow: true, background: true }));
       } else {
-        ctx = await this.context(b, this.dir);
+        targetId = await this.newWindow(b, this.dir);
       }
-      const { targetId } = await b.call('Target.createTarget',
-        { url: 'about:blank', browserContextId: ctx, newWindow: true, background: true });
       s = { targetId, dir: this.dir, own: true, incognito: !!incog, context: incog, lastUsed: Date.now() };
       await this.attach(b, s);
       b.sessions.set(name, s);
@@ -268,6 +310,10 @@ class Direct extends Managed {
   async dispatchManaged(b, sname, cmd) {
     b.lastUsed = Date.now();
     const r = await super.dispatch('chrome', cmd);
+    /* --focus / --window: the window comes forward, and Chrome with it */
+    if (cmd.op === 'open' && cmd.focus) {
+      spawn('open', ['-a', '/Applications/Google Chrome.app'], { detached: true, stdio: 'ignore' }).unref();
+    }
     if (r && typeof r === 'object' && r.managed === 'chrome') {
       delete r.managed;
       Object.assign(r, { profile: profileName(this.dir), direct: true });

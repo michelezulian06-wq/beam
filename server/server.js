@@ -39,6 +39,7 @@ const HOME = process.env.BEAM_HOME || path.join(os.homedir(), '.beam');
 
 const conns = new Map();    // profile key -> {key, sock, info, alive, since}
 const pending = new Map();  // id -> {resolve, timer, conn}
+const bySite = new Set();    // sessions whose profile came from config.json "sites"
 const bound = new Map();    // session name -> profile key it was opened in ('managed:<name>' for those)
 let seq = 0;
 
@@ -54,7 +55,9 @@ const useDirect = () => config().direct !== false && direct.available();
 /* ~/.beam/config.json, written by the Beam app (or by hand). Read again when
    it changes, so a toggle in the app applies to the next command.
    { "guard": false, "approvalTimeout": 180, "autoLaunch": true,
-     "profileMap": { "michele": "Profile 1" } } */
+     "profileMap": { "michele": "Profile 1" },
+     "defaultProfile": "produzione",
+     "sites": { "search.google.com": "michele", "*.example.com": "work" } } */
 let cfgCache = { mtime: 0, data: {} };
 function config() {
   const file = path.join(HOME, 'config.json');
@@ -63,6 +66,23 @@ function config() {
     if (st.mtimeMs !== cfgCache.mtime) cfgCache = { mtime: st.mtimeMs, data: JSON.parse(fs.readFileSync(file, 'utf8')) || {} };
   } catch (e) { cfgCache = { mtime: 0, data: {} }; }
   return cfgCache.data;
+}
+
+/* The profile config.json's "sites" gives the host of `url`: an exact host,
+   or "*.example.com" for it and its subdomains ("example.com" also covers
+   "www.example.com"). The longest matching rule wins. */
+function siteProfile(url, cfg) {
+  const sites = (cfg && cfg.sites) || {};
+  let host;
+  try { host = new URL(/^[a-z][a-z0-9+.-]*:/i.test(url) ? url : 'https://' + url).hostname.toLowerCase(); }
+  catch (e) { return null; }
+  let best = null, len = -1;
+  for (const rule of Object.keys(sites)) {
+    const r = rule.trim().toLowerCase().replace(/^\*\./, '');
+    const hit = host === r || host === 'www.' + r || (rule.trim().startsWith('*.') && host.endsWith('.' + r));
+    if (hit && r.length > len) { best = sites[rule]; len = r.length; }
+  }
+  return best ? String(best) : null;
 }
 
 /* ------------------------------------------------------------ activity log */
@@ -482,6 +502,20 @@ function find(want) {
    opened on it and the command waits for its copy of Beam to connect. */
 async function route(cmd) {
   const session = cmd.session != null && cmd.session !== '' ? String(cmd.session) : 'default';
+  /* `open` with no --profile: config.json's "sites" picks it from the url,
+     and its pick is kept as the session's profile like a --profile would be */
+  if ((cmd.profile == null || cmd.profile === '') && cmd.op === 'open' && cmd.url && !cmd.incognito) {
+    const cfg = config();
+    const p = siteProfile(cmd.url, cfg);
+    if (p) { cmd.profile = p; cmd.siteRule = true; }
+    /* a session a site rule moved elsewhere comes back to the default
+       profile for a site with no rule */
+    else if (bySite.has(session) && cfg.defaultProfile) cmd.profile = String(cfg.defaultProfile);
+  }
+  if (cmd.op === 'open' && cmd.profile != null && cmd.profile !== '') {
+    if (cmd.siteRule) bySite.add(session); else bySite.delete(session);
+  }
+  if (cmd.op === 'end') bySite.delete(session);
   if (cmd.profile != null && cmd.profile !== '' && cmd.profile !== true) {
     const want = String(cmd.profile);
     if (useDirect() && !managed.has(want)) {
@@ -591,6 +625,17 @@ function allProfiles() {
       resolveProfile(p.profile, cfg).dir === cp.dir);
     if (mine) { mine.chrome = cp.dir; continue; }
     rows.push({ profile: cp.name, id: cp.dir, chrome: cp.dir, connected: false, sessions: [] });
+  }
+  /* the names config.json gives each profile, which one is the default,
+     and the sites that go to it */
+  const map = cfg.profileMap || {};
+  const dirOf = (name) => { const cp = resolveProfile(name, cfg); return cp ? cp.dir : null; };
+  const defDir = useDirect() ? (cfg.defaultProfile ? dirOf(cfg.defaultProfile) : lastUsedProfile()) : null;
+  for (const row of rows) {
+    if (!row.chrome) continue;
+    row.aliases = Object.keys(map).filter((k) => map[k] === row.chrome && k.toLowerCase() !== String(row.profile).toLowerCase());
+    row.sites = Object.keys(cfg.sites || {}).filter((h) => dirOf(cfg.sites[h]) === row.chrome);
+    if (defDir) row.isDefault = row.chrome === defDir;
   }
   if (useDirect()) {
     const st = direct.status();

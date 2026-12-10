@@ -270,14 +270,20 @@ class Managed {
       b.sessions.delete(name);
       s = null;
     }
-    if (s && !opts.fresh) {
+    let wasIncognito = !!(s && s.incognito);
+    /* --new / --window: a fresh window, the old one closed */
+    if (s && opts.fresh) {
+      try { await b.call('Target.closeTarget', { targetId: s.targetId }); } catch (e) {}
+      b.sessions.delete(name);
+      s = null;
+    } else if (s) {
       const { targetInfos } = await b.call('Target.getTargets', {});
       if (!targetInfos.some((t) => t.targetId === s.targetId)) s = null;
     }
     if (!s) {
       const spec = { url: 'about:blank', newWindow: true, background: true };
       let ctx = null;
-      if (opts.incognito || (b.sessions.get(name) || {}).incognito) {
+      if (opts.incognito || wasIncognito) {
         ({ browserContextId: ctx } = await b.call('Target.createBrowserContext', { disposeOnDetach: false }));
         spec.browserContextId = ctx;
       }

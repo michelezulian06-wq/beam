@@ -26,7 +26,7 @@ function token() {
 /* value-less flags: otherwise they would swallow the argument that follows
    (e.g. `beam set --dry '{...}'`) */
 const BOOL = new Set(['json', 'dry', 'hidden', 'raw', 'background', 'stop', 'all', 'force', 'focus', 'new', 'failed', 'clear',
-  'boxes', 'marks', 'png', 'hires', 'hook', 'incognito', 'submit']);
+  'boxes', 'marks', 'png', 'hires', 'hook', 'incognito', 'submit', 'window']);
 
 const argv = process.argv.slice(2);
 const op = argv.shift();
@@ -52,6 +52,8 @@ const HELP = `beam — drive Chrome as text
     beam outline [--sel CSS] [--depth N]            structure tree
     beam fields  [--sel CSS] [--hidden]             every form field (JSON)
     beam text    [--sel CSS] [--max N] [--from N]   readable text
+                 [--grep RE] [--around N]           only the lines matching RE (any case),
+                                                    with N lines around each
     beam html    [--sel CSS] [--max N]              raw HTML
     beam info | tabs | frames | sessions
     beam profiles                                   the Chrome profiles with Beam connected;
@@ -61,8 +63,12 @@ const HELP = `beam — drive Chrome as text
                                                     turn it on in the Beam panel first
 
   act
-    beam open <url> [--new] [--focus] [--incognito]
+    beam open <url> [--new] [--focus] [--window] [--incognito]
                                         its own window, unfocused; reuses that session's tab.
+                                        --new: a fresh window (the old one is closed);
+                                        --window: the same, brought forward for the person
+                                        No --profile: config.json "sites" picks one by host,
+                                        else "defaultProfile".
                                         Closed after 10 minutes without commands.
                                         --incognito: an Incognito window, no logins; the
                                         session stays Incognito until \`beam end\`
@@ -219,7 +225,11 @@ function build() {
   for (const k of Object.keys(opts)) cmd[k] = opts[k];
 
   switch (op) {
-    case 'open': case 'nav': cmd.url = positional[0]; break;
+    case 'open': case 'nav':
+      cmd.url = positional[0];
+      /* --window: a new window of its own, brought forward */
+      if (op === 'open' && cmd.window) { cmd.new = true; cmd.focus = true; }
+      break;
     case 'use': cmd.tab = positional[0]; break;
     case 'click': case 'hover': cmd.target = positional[0]; break;
     case 'drag': cmd.target = positional[0]; cmd.to = positional[1]; break;
@@ -276,6 +286,9 @@ function build() {
       break;
     case 'text': case 'html': case 'snap': case 'outline': case 'fields':
       if (positional[0] && !opts.sel) cmd.sel = positional[0];
+      /* --grep filters here, so it reads the whole page unless --max says otherwise */
+      if (op === 'text' && opts.grep != null && cmd.max == null) cmd.max = 5000000;
+      delete cmd.grep; delete cmd.around;
       break;
   }
   if (cmd.newTab === 'false') cmd.newTab = false;
@@ -315,6 +328,24 @@ function render(op, r) {
       .concat(skippedLines(r)).join('\n');
   }
   if (op === 'outline') return [`${r.title}`, `${r.url}`, '', r.structure].join('\n');
+  if (op === 'text' && opts.grep != null && opts.grep !== true) {
+    const lines = String(r.text || '').split('\n');
+    let re;
+    try { re = new RegExp(String(opts.grep), 'i'); } catch (e) { throw new Error('--grep: ' + e.message); }
+    const around = Math.max(0, Number(opts.around) || 0);
+    const keep = new Set();
+    lines.forEach((l, i) => { if (re.test(l)) for (let j = i - around; j <= i + around; j++) if (j >= 0 && j < lines.length) keep.add(j); });
+    const out = [];
+    let last = -2;
+    for (const i of [...keep].sort((a, b) => a - b)) {
+      if (around && last >= 0 && i > last + 1) out.push('--');
+      out.push(lines[i]);
+      last = i;
+    }
+    const hits = lines.filter((l) => re.test(l)).length;
+    return [`${r.title} · ${hits} matching line${hits === 1 ? '' : 's'} of ${lines.length}`, '', out.join('\n')]
+      .concat(skippedLines(r)).join('\n').trimEnd();
+  }
   if (op === 'text') return [`${r.title} · ${r.chars} characters`, '', r.text].concat(skippedLines(r)).join('\n');
   if (op === 'html') return r.html;
   if (op === 'tabs') {
@@ -338,8 +369,12 @@ function render(op, r) {
       (p.chrome ? `  (Chrome "${p.chrome}")` : '') + (p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : ''));
     if (dir.length) {
       out.unshift('your Chrome, direct (no extension needed; --profile <name>):',
-        ...dir.map((p) => `  ${p.profile}  (${p.chrome})${p.open ? ' · open' : ''}` +
-          (p.sessions && p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '')), '');
+        ...dir.map((p) => `${p.isDefault ? '*' : ' '} ${p.profile}` +
+          (p.aliases && p.aliases.length ? ` = ${p.aliases.join(', ')}` : '') +
+          `  (${p.chrome})${p.open ? ' · open' : ''}` +
+          (p.sites && p.sites.length ? `  sites: ${p.sites.join(', ')}` : '') +
+          (p.sessions && p.sessions.length ? `  sessions: ${p.sessions.join(', ')}` : '')),
+        ...(dir.some((p) => p.isDefault) ? ['* default when no --profile is given and no site rule matches'] : []), '');
     }
     if (!conn.length && !dir.length) out.push('  no Chrome profile connected');
     if (mng.length) {

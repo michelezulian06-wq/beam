@@ -29,7 +29,9 @@ See **Visual pages**. The normal flow is:
 
 1. `beam open <url>` once. It uses a Chrome window of its own that stays
    unfocused, and every later `open` reuses that same tab. Do not pass `--new`.
-   Do not pass `--focus` unless the person asked to look at it. Do not
+   Do not pass `--focus` unless the person asked to look at it. When they ask
+   for a new window to look at, `beam open <url> --window` (a fresh window,
+   brought forward; the session's old one is closed). Do not
    `beam close` when the task is done: Beam closes the window by itself after
    10 minutes without commands, and when the Claude Code chat ends.
    Two Claude Code chats already get two windows: the CLI names the session
@@ -52,6 +54,7 @@ beam snap    [--sel CSS] [--max N] [--hidden] [--boxes]   # interactive elements
 beam outline [--sel CSS] [--depth N]            # the HTML structure tree
 beam fields  [--sel CSS] [--hidden] [--vlen N]  # every form field, as JSON
 beam text    [--sel CSS] [--max N] [--from N]   # readable text
+beam text    --grep 'PHP|Versione' [--around 2] # only the matching lines (regex, any case)
 beam html    [--sel CSS] [--max N]              # raw HTML (use it last)
 beam info | tabs | frames | sessions | profiles
 beam network [filter] [--type xhr,doc,js,css,img] [--method M] [--failed] [--last N] [--clear]
@@ -116,6 +119,7 @@ log is off`, ask them to open the Beam panel and press **Enable network log**
 
 ```
 beam open <url> [--new] [--focus]   its own window, unfocused; reuses that session's tab
+beam open <url> --window            a fresh window brought forward (when the person wants to see it)
 beam open <url> --incognito         the same, in an Incognito window (no logins); sticky until `beam end`
 beam end                            close this session's window and forget the session
 beam focus                          bring the Beam window forward
@@ -258,15 +262,22 @@ task is done: a session with no command for 10 minutes loses its window, and
 the next `beam open` makes a new one. `beam end` closes it now.
 
 Chrome profiles: run `beam profiles` before the first `beam open` of a task.
+It marks the default profile with `*`, shows the other names a profile has
+(`= produzione`) and the sites routed to it (`sites: search.google.com`),
+all from `~/.beam/config.json` (`profileMap`, `defaultProfile`, `sites`).
 - The person named one ("in my work profile"): pass `--profile <name>` on that
   `open`. If the name is not listed, ask them to open Chrome on that profile
   and name it in its Beam panel (the **profile** field): Beam cannot open a
   profile itself.
+- The site's host is under `sites:` of a profile, or a profile is marked `*`:
+  no flag, no question. `beam open <url>` goes to the site's profile, else to
+  the default one.
 - One profile listed, or `BEAM_PROFILE` is set: no flag, no question.
-- Two or more listed and none named: ask the person which one to use, listing
-  the names (`#id` for an unnamed one), and wait for the answer before
-  opening anything. Do not guess from the site: a profile without the login
-  shows a login page, not an error.
+- Two or more listed, none named, no `*` and no site rule: ask the person
+  which one to use, listing the names (`#id` for an unnamed one), and wait for
+  the answer before opening anything. Do not guess from the site: a profile
+  without the login shows a login page, not an error. Once they answer for a
+  site they will use again, offer to add it to `sites` in `~/.beam/config.json`.
 
 The session's later commands follow the profile of that `open` until
 `beam end`, so ask once per task, not per command.

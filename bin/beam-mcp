@@ -47,9 +47,10 @@ const TOOLS = [
   { name: 'beam_open', title: 'Open a url',
     description: 'Open a url in Beam\'s own Chrome window (unfocused, the same tab is reused).',
     inputSchema: S({ url: str('the url'), focus: bool('bring the window forward'),
+      window: bool('a fresh window, brought forward (the session\'s old one is closed)'),
       incognito: bool('open it in an Incognito window, without the user\'s logins; the session stays Incognito until it ends (beam_command end)'),
       profile: str('the Chrome profile to open it in, by the name the user gave it in the Beam panel (["profiles"] lists them); later calls follow it') }, ['url']), annotations: RW,
-    args: (a) => ['open', a.url].concat(a.focus ? ['--focus'] : [], a.incognito ? ['--incognito'] : [], a.profile ? ['--profile', a.profile] : []) },
+    args: (a) => ['open', a.url].concat(a.focus ? ['--focus'] : [], a.window ? ['--window'] : [], a.incognito ? ['--incognito'] : [], a.profile ? ['--profile', a.profile] : []) },
 
   { name: 'beam_snap', title: 'Read the page',
     description: 'The interactive elements of the bound tab, one per line, with @n refs to act on.',
@@ -64,8 +65,9 @@ const TOOLS = [
 
   { name: 'beam_text', title: 'Read the text',
     description: 'The readable text of the page, or of one element.',
-    inputSchema: S({ sel: str('CSS scope'), max: num('characters (20000)'), from: num('offset'), frame: FRAME }), annotations: RO,
-    args: (a) => ['text'].concat(flags(a, ['sel', 'max', 'from', 'frame'])) },
+    inputSchema: S({ sel: str('CSS scope'), max: num('characters (20000)'), from: num('offset'), frame: FRAME,
+      grep: str('only the lines matching this regex (any case); reads the whole page'), around: num('lines kept around each match') }), annotations: RO,
+    args: (a) => ['text'].concat(flags(a, ['sel', 'max', 'from', 'frame', 'grep', 'around'])) },
 
   { name: 'beam_set', title: 'Fill many fields',
     description: 'Fill many fields in one call: {"<target>": "<value>", …}. dry:true previews the diff and writes nothing.',
