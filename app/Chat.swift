@@ -8,6 +8,7 @@
 
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - Modello
 
@@ -22,6 +23,7 @@ struct ChatItem: Identifiable, Codable, Hashable {
     var tool: String?          // nome grezzo dello strumento
     var arg: String?
     var done = false
+    var images: [String]?      // foto di riferimento allegate (percorsi in ~/.beam/lavoro/allegati)
 }
 
 @MainActor
@@ -37,6 +39,7 @@ final class ChatSession: ObservableObject, Identifiable {
     @Published var status = ""
     @Published var unread = false { didSet { Chats.shared.objectWillChange.send() } }
     @Published var draft = ""
+    @Published var attachments: [String] = []
 
     private var proc: Process?
     private var buffer = Data()
@@ -76,12 +79,17 @@ final class ChatSession: ObservableObject, Identifiable {
 
     // MARK: invio
 
-    func send(_ raw: String) {
+    func send(_ raw: String, images: [String] = []) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !running else { return }
+        guard !text.isEmpty || !images.isEmpty, !running else { return }
         if profile.isEmpty || store.profile(profile) == nil, let d = store.defaultTarget { profile = d.beamName }
-        if items.isEmpty { title = ChatSession.titleFrom(text) }
-        items.append(ChatItem(kind: .user, text: text))
+        if items.isEmpty { title = ChatSession.titleFrom(text.isEmpty ? (images.count == 1 ? "Immagine di riferimento" : "\(images.count) immagini di riferimento") : text) }
+        items.append(ChatItem(kind: .user, text: text, images: images.isEmpty ? nil : images))
+        var prompt = text.isEmpty ? "Guarda le immagini che ti ho allegato." : text
+        if !images.isEmpty {
+            prompt += "\n\n[" + (images.count == 1 ? "Ti ho allegato un'immagine" : "Ti ho allegato \(images.count) immagini") +
+                " come riferimento: " + images.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
+        }
         updated = Date()
         var args = ["-p", "--output-format", "stream-json", "--verbose",
                     "--allowedTools", "mcp__plugin_beam-chrome_beam,Bash(beam:*),Read,Glob,Grep,Write(~/.beam/lavoro/**),Edit(~/.beam/lavoro/**)",
@@ -90,7 +98,7 @@ final class ChatSession: ObservableObject, Identifiable {
         gotResult = false
         stopped = false
         status = "Legge la richiesta"
-        launch(args, stdin: text)
+        launch(args, stdin: prompt)
         Chats.shared.save()
     }
 
@@ -356,6 +364,106 @@ final class Chats: ObservableObject {
     }
 }
 
+// MARK: - Foto allegate
+
+enum Attach {
+    static var dir: URL { Paths.beamHome.appendingPathComponent("lavoro/allegati") }
+    static let exts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tif", "tiff", "bmp"]
+
+    /* le foto si copiano nella cartella di lavoro: Claude le legge da lì */
+    static func add(file url: URL) -> String? {
+        guard exts.contains(url.pathExtension.lowercased()) else { return nil }
+        let ext = url.pathExtension.lowercased()
+        if ext == "heic" || ext == "tif" || ext == "tiff" || ext == "bmp" {
+            guard let img = NSImage(contentsOf: url) else { return nil }
+            return save(img)
+        }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent(UUID().uuidString.prefix(8).lowercased() + "-" + url.lastPathComponent.replacingOccurrences(of: " ", with: "-"))
+        do { try FileManager.default.copyItem(at: url, to: dest); return dest.path } catch { return nil }
+    }
+
+    static func save(_ img: NSImage) -> String? {
+        guard let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dest = dir.appendingPathComponent("incollata-" + UUID().uuidString.prefix(8).lowercased() + ".png")
+        do { try png.write(to: dest); return dest.path } catch { return nil }
+    }
+
+    /* ⌘V: file immagine copiati dal Finder, o un'immagine (es. uno screenshot) */
+    static func fromPasteboard() -> [String] {
+        let pb = NSPasteboard.general
+        let urls = (pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+        let files = urls.compactMap { add(file: $0) }
+        if !files.isEmpty { return files }
+        if pb.string(forType: .string) == nil, let img = NSImage(pasteboard: pb), let p = save(img) { return [p] }
+        return []
+    }
+
+    static func choose() -> [String] {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.image]
+        panel.message = "Foto da dare a Claude come riferimento"
+        guard panel.runModal() == .OK else { return [] }
+        return panel.urls.compactMap { add(file: $0) }
+    }
+
+    static func drop(_ providers: [NSItemProvider], into chat: ChatSession) -> Bool {
+        var any = false
+        for p in providers {
+            if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                any = true
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { if let path = add(file: url) { chat.attachments.append(path) } } }
+                }
+            } else if p.canLoadObject(ofClass: NSImage.self) {
+                any = true
+                _ = p.loadObject(ofClass: NSImage.self) { obj, _ in
+                    guard let img = obj as? NSImage else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { if let path = save(img) { chat.attachments.append(path) } } }
+                }
+            }
+        }
+        return any
+    }
+}
+
+/* una foto allegata, piccola; clic per aprirla in Anteprima */
+struct AttachmentThumb: View {
+    let path: String
+    var height: CGFloat = 64
+    var onRemove: (() -> Void)?
+    @State private var hover = false
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if let img = NSImage(contentsOfFile: path) {
+                    Image(nsImage: img).resizable().scaledToFill()
+                } else {
+                    Rectangle().fill(BeamTheme.panel).overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+                }
+            }
+            .frame(width: height * 1.3, height: height)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(BeamTheme.line))
+            .onTapGesture { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+            .help(URL(fileURLWithPath: path).lastPathComponent)
+            if let onRemove, hover {
+                Button(action: onRemove) {
+                    Image(systemName: "xmark.circle.fill").font(.system(size: 16))
+                        .symbolRenderingMode(.palette).foregroundStyle(.white, .black.opacity(0.7))
+                }
+                .buttonStyle(.plain).padding(4).help("Togli")
+            }
+        }
+        .onHover { hover = $0 }
+    }
+}
+
 // MARK: - Come appare uno strumento
 
 enum ToolLook {
@@ -420,6 +528,7 @@ struct ChatView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chat: ChatSession
     @FocusState private var focused: Bool
+    @State private var dropping = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -444,8 +553,9 @@ struct ChatView: View {
                 .onChange(of: chat.items.last?.detail) { _, _ in proxy.scrollTo("bottom", anchor: .bottom) }
                 .onAppear { proxy.scrollTo("bottom", anchor: .bottom) }
             }
-            Composer(chat: chat, focused: $focused)
+            Composer(chat: chat, focused: $focused, dropping: dropping)
         }
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { Attach.drop($0, into: chat) }
         .navigationTitle(chat.title)
         .navigationSubtitle(chat.target.map { "Profilo " + $0.name } ?? "")
         .toolbar {
@@ -492,10 +602,17 @@ struct BlockView: View {
             case .user:
                 HStack {
                     Spacer(minLength: 120)
-                    Text(it.text)
-                        .textSelection(.enabled)
-                        .padding(.horizontal, 15).padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(BeamTheme.accent.opacity(0.16)))
+                    VStack(alignment: .trailing, spacing: 6) {
+                        if let imgs = it.images, !imgs.isEmpty {
+                            HStack(spacing: 6) { ForEach(imgs, id: \.self) { AttachmentThumb(path: $0, height: 110) } }
+                        }
+                        if !it.text.isEmpty {
+                            Text(it.text)
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 15).padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(BeamTheme.accent.opacity(0.16)))
+                        }
+                    }
                 }
             case .assistant:
                 MarkdownText(text: it.text)
@@ -742,11 +859,23 @@ struct Composer: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chat: ChatSession
     var focused: FocusState<Bool>.Binding
+    var dropping = false
+    @State private var pasteMonitor: Any?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if !store.picks.isEmpty { PicksBar().padding(.horizontal, 12).padding(.top, 10) }
-            TextField("Chiedi a Claude…", text: $chat.draft, axis: .vertical)
+            if !chat.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(chat.attachments, id: \.self) { p in
+                            AttachmentThumb(path: p) { chat.attachments.removeAll { $0 == p } }
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.top, 12)
+                }
+            }
+            TextField(chat.attachments.isEmpty ? "Chiedi a Claude…" : "Cosa deve farci Claude?", text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 14))
                 .lineLimit(1...10)
@@ -754,6 +883,13 @@ struct Composer: View {
                 .onSubmit(send)
                 .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 8)
             HStack(spacing: 8) {
+                Button { chat.attachments += Attach.choose() } label: {
+                    Image(systemName: "paperclip").font(.system(size: 14, weight: .medium))
+                        .frame(width: 28, height: 26)
+                        .background(Capsule().fill(Color.primary.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+                .help("Allega foto di riferimento (anche trascinandole qui o con ⌘V)")
                 ProfileMenu(selection: $chat.profile)
                     .disabled(chat.running)
                     .help("Il profilo Chrome in cui lavora questa chat")
@@ -788,7 +924,20 @@ struct Composer: View {
         }
         .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous)
-            .stroke(focused.wrappedValue ? BeamTheme.accent.opacity(0.6) : BeamTheme.line, lineWidth: focused.wrappedValue ? 1.5 : 1))
+            .stroke(dropping || focused.wrappedValue ? BeamTheme.accent.opacity(0.6) : BeamTheme.line,
+                    style: StrokeStyle(lineWidth: dropping || focused.wrappedValue ? 1.5 : 1, dash: dropping ? [6, 4] : [])))
+        .onAppear {
+            /* ⌘V con un'immagine negli appunti: diventa un allegato */
+            pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [chat] e in
+                guard e.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                      e.charactersIgnoringModifiers == "v", focused.wrappedValue else { return e }
+                let got = Attach.fromPasteboard()
+                if got.isEmpty { return e }
+                chat.attachments += got
+                return nil
+            }
+        }
+        .onDisappear { if let m = pasteMonitor { NSEvent.removeMonitor(m); pasteMonitor = nil } }
         .shadow(color: .black.opacity(0.16), radius: 16, y: 6)
         .animation(.easeOut(duration: 0.15), value: focused.wrappedValue)
         .frame(maxWidth: 780)
@@ -796,13 +945,15 @@ struct Composer: View {
         .frame(maxWidth: .infinity)
     }
 
-    var canSend: Bool { !chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.paused }
+    var canSend: Bool { (!chat.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !chat.attachments.isEmpty) && !store.paused }
 
     func send() {
         guard canSend, !chat.running else { return }
         let t = chat.draft
+        let imgs = chat.attachments
         chat.draft = ""
-        chat.send(t)
+        chat.attachments = []
+        chat.send(t, images: imgs)
     }
 }
 

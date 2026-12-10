@@ -773,6 +773,10 @@ enum Snapshot {
             ChatItem(kind: .info, text: "18 s · 4 passi"),
         ], profile: Store.shared.defaultTarget?.beamName ?? "", claudeSession: nil, beamSession: "app-demo01", updated: Date()))
         Chats.shared.list.insert(demo, at: 0)
+        if let icon = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"), let img = NSImage(contentsOf: icon), let p = Attach.save(img) {
+            demo.items[0].images = [p]
+            demo.attachments = [p]
+        }
         guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }) else { NSApp.terminate(nil); return }
         w.setContentSize(NSSize(width: 1320, height: 860))
         for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("profili", Nav.profiles)] {

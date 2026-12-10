@@ -258,7 +258,9 @@ bash app/build.sh        # → /Applications/Beam.app
   own Chrome profile and window (`BEAM_SESSION`). Each message runs
   `claude -p` (Claude Code, headless, with this plugin); the answer streams
   in, and the browser steps fold into one line ("4 passi nel browser") that
-  opens on a click. Chats survive a restart (`~/.beam/chats.json`). The sidebar
+  opens on a click. Reference photos go with a message: the paperclip, drag them onto the
+  chat, or ⌘V (a screenshot too); they are copied to `~/.beam/lavoro/allegati`
+  and Claude looks at them before answering. Chats survive a restart (`~/.beam/chats.json`). The sidebar
   shows which chat is working, waiting for you, or has answered. Also from
   the menu bar.
 - **Overview**: what Claude is doing or waiting for, the chats, the open
