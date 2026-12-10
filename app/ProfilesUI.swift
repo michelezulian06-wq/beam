@@ -32,6 +32,7 @@ enum Pictures {
 struct Avatar: View {
     let p: BeamProfile
     var size: CGFloat = 40
+    var live = true
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Group {
@@ -53,9 +54,11 @@ struct Avatar: View {
             .frame(width: size, height: size)
             .clipShape(Circle())
             .overlay(Circle().stroke(hexColor(p.color).opacity(0.8), lineWidth: p.picture != nil ? 2 : 0))
-            Circle().fill(liveColor)
-                .frame(width: size * 0.28, height: size * 0.28)
-                .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+            if live {
+                Circle().fill(liveColor)
+                    .frame(width: size * 0.28, height: size * 0.28)
+                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+            }
         }
     }
     var liveColor: Color {
@@ -203,7 +206,7 @@ struct ProfileCard: View {
                 if !p.isManaged {
                     Button("Apri") { store.openChrome(p.chrome ?? p.name) }
                 }
-                Button("Chiedi qui") { ChatStore.shared.profile = p.beamName; store.section = .ask }
+                Button("Nuova chat qui") { Chats.shared.new(profile: p.beamName) }
                     .disabled(p.access == "block")
                 Spacer()
                 if !sessions.isEmpty {
@@ -329,8 +332,7 @@ struct ProfileDetail: View {
                             }
                         }
                         Button {
-                            ChatStore.shared.profile = p.beamName
-                            store.section = .ask
+                            Chats.shared.new(profile: p.beamName)
                             dismiss()
                         } label: { Label("Chiedi a Claude qui", systemImage: "text.bubble") }
                             .disabled(store.access[p.policyKey ?? ""] == "block")

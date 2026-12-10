@@ -307,7 +307,7 @@ final class Store: ObservableObject {
     @Published var thumbsOn = true
     @Published var pickerOn = true
     @Published var workMode = "auto"     // auto | visual | background
-    @Published var section: Section = .ask
+    @Published var nav: Nav = .overview
     private let thumbCache = NSCache<NSNumber, NSImage>()
 
     private var notified = Set<Int>()
@@ -350,6 +350,8 @@ final class Store: ObservableObject {
         started = true
         loadConfig()
         loadCredentials()
+        Chats.shared.load()
+        if let first = Chats.shared.list.first { nav = .chat(first.id) } else { Chats.shared.new() }
         Task { await ensureHub() }
         Task {
             var tick = 0
@@ -725,6 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
         HotKey.register()
         Task { @MainActor in Store.shared.start() }
+        if let dir = ProcessInfo.processInfo.environment["BEAM_SHOT"] { Task { @MainActor in await Snapshot.run(dir) } }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -751,6 +754,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "Beam" }) {
             w.makeKeyAndOrderFront(nil)
         }
+    }
+}
+
+/* BEAM_SHOT=<cartella>: immagini della finestra (Panoramica, una chat di
+   esempio), per controllare la grafica senza toccare lo schermo; poi esce */
+@MainActor
+enum Snapshot {
+    static func run(_ dir: String) async {
+        try? await Task.sleep(nanoseconds: 4_000_000_000)
+        let demo = ChatSession(ChatSession.Saved(id: UUID(), title: "Pulsante arrotondato su farmerbit.it", items: [
+            ChatItem(kind: .user, text: "Questo pulsante fallo con gli angoli arrotondati e il testo in maiuscolo"),
+            ChatItem(kind: .tool, text: "", detail: "working in the person's own tab now: Farmerbit — Home", tool: "mcp__plugin_beam-chrome_beam__beam_here", done: true),
+            ChatItem(kind: .tool, text: "", detail: "200 GET /wp-json/wp/v2/pages/7?context=edit", tool: "mcp__plugin_beam-chrome_beam__beam_fetch", arg: "/wp-json/wp/v2/pages/7?context=edit", done: true),
+            ChatItem(kind: .tool, text: "", detail: "→ saved: page 7", tool: "mcp__plugin_beam-chrome_beam__beam_fetch", arg: "/wp-json/wp/v2/pages/7", done: true),
+            ChatItem(kind: .tool, text: "", tool: "mcp__plugin_beam-chrome_beam__beam_command", arg: "reload", done: true),
+            ChatItem(kind: .assistant, text: "Fatto. Il pulsante **«Scopri di più»** ora ha:\n\n- angoli arrotondati a 30 px\n- testo in maiuscolo\n\nHo ricaricato la tua scheda: lo vedi già. La modifica è nel blocco Pulsante della pagina 7, quindi resta anche se riapri l'editor."),
+            ChatItem(kind: .info, text: "18 s · 4 passi"),
+        ], profile: Store.shared.defaultTarget?.beamName ?? "", claudeSession: nil, beamSession: "app-demo01", updated: Date()))
+        Chats.shared.list.insert(demo, at: 0)
+        guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }) else { NSApp.terminate(nil); return }
+        w.setContentSize(NSSize(width: 1320, height: 860))
+        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("profili", Nav.profiles)] {
+            Store.shared.nav = nav
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            /* le finestre della propria app si leggono senza permessi */
+            typealias Grab = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+            guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { continue }
+            let grab = unsafeBitCast(sym, to: Grab.self)
+            guard let img = grab(.null, 1 << 3, UInt32(w.windowNumber), 1 << 0 | 1 << 3)?.takeRetainedValue() else { continue }
+            let rep = NSBitmapImageRep(cgImage: img)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+        }
+        NSApp.terminate(nil)
     }
 }
 
@@ -901,70 +937,92 @@ struct EventRow: View {
 
 // MARK: - Finestra principale
 
-enum Section: String, CaseIterable, Identifiable {
-    case ask = "Chiedi", overview = "Panoramica", profiles = "Profili", sessions = "Sessioni", activity = "Cronologia",
-         credentials = "Credenziali", settings = "Impostazioni"
-    var id: String { rawValue }
-    var icon: String {
-        switch self {
-        case .ask: return "text.bubble"
-        case .overview: return "gauge.with.dots.needle.33percent"
-        case .profiles: return "person.2"
-        case .sessions: return "macwindow.on.rectangle"
-        case .activity: return "list.bullet.rectangle"
-        case .credentials: return "key"
-        case .settings: return "gearshape"
-        }
-    }
+enum Nav: Hashable {
+    case overview, chat(UUID), profiles, activity, credentials
 }
 
 struct RootView: View {
     @EnvironmentObject var store: Store
-    private var selection: Binding<Section?> {
-        Binding(get: { store.section }, set: { if let s = $0 { store.section = s } })
+    @ObservedObject var chats = Chats.shared
+
+    private var selection: Binding<Nav?> {
+        Binding(get: { store.nav }, set: { if let s = $0 { store.nav = s } })
     }
-    private var section: Section { store.section }
+    private var currentChat: ChatSession? {
+        if case .chat(let id) = store.nav { return chats.get(id) }
+        return nil
+    }
 
     var body: some View {
         NavigationSplitView {
             List(selection: selection) {
-                ForEach(Section.allCases) { s in
-                    Label(s.rawValue, systemImage: s.icon)
-                        .badge(s == .overview && !store.approvals.isEmpty ? store.approvals.count : 0)
-                        .tag(s)
+                Label("Panoramica", systemImage: "square.grid.2x2")
+                    .badge(store.approvals.count)
+                    .tag(Nav.overview)
+
+                SwiftUI.Section {
+                    ForEach(chats.list) { c in
+                        SidebarChatRow(chat: c)
+                            .tag(Nav.chat(c.id))
+                            .contextMenu {
+                                if let w = c.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
+                                if c.running { Button("Ferma la risposta") { c.stop() } }
+                                Divider()
+                                Button("Chiudi la chat") { chats.close(c) }
+                            }
+                    }
+                } header: {
+                    Text("Chat")
+                }
+
+                SwiftUI.Section("Beam") {
+                    Label("Profili", systemImage: "person.2").tag(Nav.profiles)
+                    Label("Cronologia", systemImage: "clock.arrow.circlepath").tag(Nav.activity)
+                    Label("Credenziali", systemImage: "key").tag(Nav.credentials)
                 }
             }
-            .navigationSplitViewColumnWidth(min: 170, ideal: 190)
-            .safeAreaInset(edge: .bottom) { hubFooter.padding(10) }
+            .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
+            .safeAreaInset(edge: .top) {
+                Button { chats.new() } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "square.and.pencil")
+                        Text("Nuova chat")
+                        Spacer()
+                        Text("⌘N").font(.caption).foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(BeamTheme.accent.opacity(0.14)))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 2)
+            }
+            .safeAreaInset(edge: .bottom) { hubFooter.padding(.horizontal, 14).padding(.vertical, 10) }
         } detail: {
             VStack(spacing: 0) {
                 if store.paused { PausedBar() }
-                if !store.approvals.isEmpty && section != .overview {
-                    VStack(spacing: 8) { ForEach(store.approvals) { ApprovalCard(a: $0, compact: true) } }
+                let others = store.approvals.filter { $0.session != currentChat?.beamSession }
+                if !others.isEmpty && store.nav != .overview {
+                    VStack(spacing: 8) { ForEach(others) { ApprovalCard(a: $0, compact: true) } }
                         .padding([.horizontal, .top], 16)
                 }
                 detail.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            .overlay(alignment: .top) {
                 if let f = store.flash ?? store.lastError {
-                    HStack {
-                        Image(systemName: store.lastError == f ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
-                        Text(f).lineLimit(2)
-                        Spacer()
-                        if store.lastError == f { Button("OK") { store.lastError = nil }.buttonStyle(.borderless) }
-                    }
-                    .font(.callout)
-                    .foregroundStyle(store.lastError == f ? .red : .green)
-                    .padding(10)
-                    .background(.bar)
+                    Toast(text: f, error: store.lastError == f, dismiss: store.lastError == f ? { store.lastError = nil } : nil)
+                        .padding(.top, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
             }
-            .navigationTitle(section.rawValue)
+            .animation(.easeOut(duration: 0.2), value: store.flash ?? store.lastError)
             .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItem(placement: .navigation) {
                     Button { store.togglePause() } label: {
                         Label(store.paused ? "Riprendi" : "Ferma Claude", systemImage: store.paused ? "play.fill" : "stop.fill")
                             .labelStyle(.titleAndIcon)
                     }
-                    .tint(store.paused ? .green : .red)
+                    .tint(store.paused ? BeamTheme.fine : BeamTheme.stop)
                     .help(store.paused ? "Riprendi Beam (\(HotKey.label))" : "Ferma subito ogni comando di Claude nel browser (\(HotKey.label), anche da un'altra app)")
                     .disabled(store.hubDown || store.oldHub != nil)
                 }
@@ -973,23 +1031,25 @@ struct RootView: View {
     }
 
     var hubFooter: some View {
-        HStack(spacing: 6) {
-            Dot(color: store.hubDown ? .red : store.oldHub != nil ? .orange : (store.state?.connected == true || !store.managedProfiles.isEmpty ? .green : .yellow))
-            Text(store.hubDown ? "Hub spento" : store.oldHub.map { "Hub v\($0) (vecchio)" } ?? "Hub v\(store.state?.version ?? "?")")
+        HStack(spacing: 8) {
+            BeamDot(size: 7, color: store.hubDown ? BeamTheme.stop : store.oldHub != nil ? BeamTheme.wait : store.paused ? BeamTheme.stop : BeamTheme.fine, live: false)
+            Text(store.hubDown ? "Hub spento" : store.oldHub.map { "Hub v\($0) (vecchio)" } ?? (store.paused ? "In pausa" : "Beam \(store.state?.version ?? "?")"))
                 .font(.caption).foregroundStyle(.secondary)
             Spacer()
+            SettingsLink { Image(systemName: "gearshape") }
+                .buttonStyle(.borderless)
+                .help("Impostazioni (⌘,)")
         }
     }
 
     @ViewBuilder var detail: some View {
-        switch section {
-        case .ask: ChatView()
+        switch store.nav {
+        case .chat(let id):
+            if let c = chats.get(id) { ChatView(chat: c).id(id) } else { OverviewView() }
         case .overview: OverviewView()
-        case .profiles: ProfilesView()
-        case .sessions: SessionsView()
-        case .activity: ActivityView()
-        case .credentials: CredentialsView()
-        case .settings: SettingsView()
+        case .profiles: ProfilesView().navigationTitle("Profili")
+        case .activity: ActivityView().navigationTitle("Cronologia")
+        case .credentials: CredentialsView().navigationTitle("Credenziali")
         }
     }
 }
@@ -1004,90 +1064,11 @@ struct PausedBar: View {
                 Text("Ogni comando di Claude nel browser viene rifiutato finché non riprendi.").font(.caption)
             }
             Spacer()
-            Button("Riprendi") { store.setPause(false) }.buttonStyle(.borderedProminent).tint(.green)
+            Button("Riprendi") { store.setPause(false) }.buttonStyle(.borderedProminent).tint(BeamTheme.fine)
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .background(Color.red.opacity(0.85))
-    }
-}
-
-// MARK: Panoramica
-
-struct OverviewView: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if store.hubDown {
-                    GroupBox {
-                        HStack {
-                            Image(systemName: "bolt.slash").foregroundStyle(.red)
-                            Text("L'hub non risponde.")
-                            Spacer()
-                            Button("Avvia hub") { Task { await store.startOrReplaceHub() } }
-                        }.padding(4)
-                    }
-                } else if let old = store.oldHub {
-                    GroupBox {
-                        HStack {
-                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
-                            Text("È acceso l'hub v\(old) (quello del plugin). Il pannello, i profili gestiti e le conferme vogliono la v\(Paths.bundledVersion ?? "?") dell'app. Le estensioni Chrome si ricollegano da sole.")
-                            Spacer()
-                            Button("Usa la v\(Paths.bundledVersion ?? "?")") { Task { await store.restartHub() } }
-                                .buttonStyle(.borderedProminent)
-                        }.padding(4)
-                    }
-                } else if store.versionMismatch, let s = store.state {
-                    GroupBox {
-                        HStack {
-                            Image(systemName: "arrow.triangle.2.circlepath").foregroundStyle(.orange)
-                            Text("È acceso l'hub v\(s.version), l'app porta la v\(Paths.bundledVersion ?? "?"). I profili gestiti e le approvazioni vogliono quello dell'app.")
-                            Spacer()
-                            Button("Riavvia con la v\(Paths.bundledVersion ?? "?")") { Task { await store.restartHub() } }
-                        }.padding(4)
-                    }
-                }
-
-                if !store.approvals.isEmpty {
-                    Text("In attesa di te").font(.title3.weight(.semibold))
-                    ForEach(store.approvals) { ApprovalCard(a: $0) }
-                }
-
-                HStack(spacing: 12) {
-                    if store.direct?.available == true && store.direct?.enabled != false {
-                        stat("Chrome diretto", store.direct?.connected == true ? "collegato" : store.direct?.waiting == true ? "Consenti?" : "pronto",
-                             "bolt.horizontal.circle", store.direct?.connected == true ? .green : .blue)
-                    } else {
-                        stat("Chrome collegati", "\(store.connectedProfiles.count)", "person.crop.circle.badge.checkmark", .green)
-                    }
-                    stat("Gestiti attivi", "\(store.managedProfiles.filter { $0.state != "off" }.count)/\(store.managedProfiles.count)", "cpu", .blue)
-                    stat("Sessioni", "\(store.sessions.count)", "macwindow", .purple)
-                    stat("Beam", store.paused ? "in pausa" : "attivo", store.paused ? "pause.circle" : "play.circle", store.paused ? .red : .green)
-                    stat("Chiedi prima di salvare", store.guardOn ? "acceso" : "spento", "hand.raised", store.guardOn ? .orange : .secondary)
-                }
-
-                Text("Ultimi comandi").font(.title3.weight(.semibold))
-                let recent = Array((store.state?.events ?? []).suffix(12).reversed())
-                if recent.isEmpty {
-                    Text("Nessun comando ancora. Quando Claude usa `beam`, lo vedi qui.").foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 8) { ForEach(recent) { EventRow(e: $0, thumbs: true) } }
-                }
-            }
-            .padding(20)
-        }
-    }
-
-    func stat(_ title: String, _ value: String, _ icon: String, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Image(systemName: icon).foregroundStyle(color)
-            Text(value).font(.title2.weight(.semibold))
-            Text(title).font(.caption).foregroundStyle(.secondary)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+        .background(BeamTheme.stop.opacity(0.85))
     }
 }
 
@@ -1148,22 +1129,6 @@ struct DirectStatusRow: View {
         if d.connected { return d.profiles.isEmpty ? "Nessun profilo usato ancora." : "Profili in uso: " + d.profiles.joined(separator: ", ") }
         if d.available { return "Chrome chiederà «Consenti» una volta, poi resta collegato finché Chrome o l'hub non si riavviano." }
         return "Apri chrome://inspect/#remote-debugging in Chrome e attiva il debug remoto. Finché è spento, Beam usa l'estensione dove c'è."
-    }
-}
-
-// MARK: Sessioni
-
-struct SessionsView: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        Group {
-            if store.sessions.isEmpty {
-                ContentUnavailableView("Nessuna sessione aperta", systemImage: "macwindow",
-                                       description: Text("Ogni chat di Claude che usa Beam ha la sua finestra: la trovi qui."))
-            } else {
-                List(store.sessions) { s in SessionLine(s: s) }
-            }
-        }
     }
 }
 
@@ -1326,17 +1291,19 @@ struct SettingsView: View {
 
 struct MenuPanel: View {
     @EnvironmentObject var store: Store
-    @ObservedObject var chat = ChatStore.shared
+    @ObservedObject var chats = Chats.shared
     @Environment(\.openWindow) private var openWindow
     @State private var quick = ""
+    @State private var quickProfile = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 20, height: 20)
                 Text("Beam").font(.headline)
                 Spacer()
-                Dot(color: store.hubDown ? .red : store.oldHub != nil ? .orange : store.paused ? .red : .green)
-                Text(store.hubDown ? "hub spento" : store.oldHub.map { "hub v\($0) vecchio" } ?? (store.paused ? "in pausa" : "v\(store.state?.version ?? "?")"))
+                BeamDot(size: 7, color: store.hubDown ? BeamTheme.stop : store.oldHub != nil ? BeamTheme.wait : store.paused ? BeamTheme.stop : BeamTheme.fine, live: false)
+                Text(store.hubDown ? "hub spento" : store.oldHub.map { "hub v\($0) vecchio" } ?? (store.paused ? "in pausa" : "attivo"))
                     .font(.caption).foregroundStyle(.secondary)
             }
 
@@ -1350,59 +1317,47 @@ struct MenuPanel: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .tint(store.paused ? .green : .red)
+            .tint(store.paused ? BeamTheme.fine : BeamTheme.stop)
             .controlSize(.large)
             .disabled(store.hubDown || store.oldHub != nil)
 
             ForEach(store.approvals) { ApprovalCard(a: $0, compact: true) }
 
-            if let r = store.running {
-                HStack(spacing: 6) {
-                    ProgressView().controlSize(.mini)
-                    Text("\(r.op) \(r.what ?? "")").lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Text(r.profile ?? "").foregroundStyle(.secondary)
-                }.font(.caption)
-            } else if let last = store.state?.events.last {
-                HStack(alignment: .top, spacing: 8) {
-                    if last.thumb == true { ThumbView(n: last.n, width: 96) }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Ultimo: \(last.op) \(last.what ?? "")").lineLimit(2).truncationMode(.middle)
-                        Text([last.profile, timeFmt.string(from: last.date)].compactMap { $0 }.joined(separator: " · "))
-                            .foregroundStyle(.secondary)
+            let busy = chats.list.filter { $0.running || $0.unread || $0.waitingApproval }
+            if !busy.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(busy.prefix(5)) { c in
+                        MenuChatRow(chat: c) { open(.chat(c.id)) }
                     }
-                }.font(.caption)
+                }
             }
 
-            Divider()
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Chiedi a Claude").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    Spacer()
-                    ProfileMenu(selection: $chat.profile).controlSize(.small)
-                }
-                HStack {
-                    TextField("es. indicizza fractotum.com/shop su Search Console", text: $quick)
-                        .textFieldStyle(.roundedBorder)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    TextField("Chiedi a Claude…", text: $quick)
+                        .textFieldStyle(.plain)
                         .onSubmit(sendQuick)
-                    Button(action: sendQuick) { Image(systemName: "arrow.up.circle.fill").font(.title3) }
-                        .buttonStyle(.borderless)
-                        .disabled(quick.trimmingCharacters(in: .whitespaces).isEmpty || chat.running)
+                    Button(action: sendQuick) {
+                        Image(systemName: "arrow.up").font(.system(size: 11, weight: .bold))
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(quick.trimmingCharacters(in: .whitespaces).isEmpty ? Color.primary.opacity(0.1) : BeamTheme.accent))
+                            .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(quick.trimmingCharacters(in: .whitespaces).isEmpty || store.paused)
                 }
-                if chat.running {
-                    HStack(spacing: 6) {
-                        ProgressView().controlSize(.mini)
-                        Text(chat.status).lineLimit(1).truncationMode(.tail)
-                    }.font(.caption).foregroundStyle(.secondary)
-                }
+                ProfileMenu(selection: $quickProfile).controlSize(.small)
             }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(BeamTheme.line))
 
             Divider()
             HStack {
-                Button("Apri pannello") { showMain() }
+                Button("Apri Beam") { open(nil) }
                 Spacer()
-                Toggle("Conferme", isOn: $store.guardOn).toggleStyle(.switch).controlSize(.mini)
-                    .onChange(of: store.guardOn) { _, _ in store.saveConfig() }
+                Toggle("Conferme", isOn: Binding(get: { store.guardOn }, set: { store.guardOn = $0; store.saveConfig() }))
+                    .toggleStyle(.switch).controlSize(.mini)
                 Button { NSApp.terminate(nil) } label: { Image(systemName: "power") }.buttonStyle(.borderless).help("Esci (l'hub resta acceso)")
             }
         }
@@ -1410,18 +1365,45 @@ struct MenuPanel: View {
         .frame(width: 360)
     }
 
-    func showMain() {
+    func open(_ nav: Nav?) {
+        if let nav { store.nav = nav }
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func sendQuick() {
         let q = quick.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !chat.running else { return }
+        guard !q.isEmpty, !store.paused else { return }
         quick = ""
-        chat.send(q)
-        store.section = .ask
-        showMain()
+        let c = chats.new(profile: quickProfile.isEmpty ? nil : quickProfile)
+        c.send(q)
+        open(.chat(c.id))
+    }
+}
+
+struct MenuChatRow: View {
+    @ObservedObject var chat: ChatSession
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                ChatAvatar(chat: chat, size: 20)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(chat.title).lineLimit(1)
+                    Group {
+                        if chat.waitingApproval { Text("aspetta te").foregroundStyle(BeamTheme.wait) }
+                        else if chat.running { Text(chat.status.isEmpty ? "lavora" : chat.status).foregroundStyle(.secondary).beamSweep() }
+                        else { Text("ha risposto").foregroundStyle(BeamTheme.accent) }
+                    }
+                    .font(.caption).lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1436,13 +1418,42 @@ struct BeamApp: App {
         Window("Beam", id: "main") {
             RootView()
                 .environmentObject(store)
-                .frame(minWidth: 760, idealWidth: 960, minHeight: 480, idealHeight: 640)
+                .frame(minWidth: 940, minHeight: 600)
+                .tint(BeamTheme.accent)
                 .onAppear { store.start() }
         }
-        .defaultSize(width: 960, height: 640)
+        .defaultSize(width: 1320, height: 880)
+        .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("Nuova chat") { Chats.shared.new(); AppDelegate.showMainWindow() }
+                    .keyboardShortcut("n")
+            }
+            CommandMenu("Chat") {
+                Button("Chat successiva") { Chats.shared.select(offset: 1) }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                Button("Chat precedente") { Chats.shared.select(offset: -1) }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                Button("Chiudi la chat") {
+                    if case .chat(let id) = Store.shared.nav, let c = Chats.shared.get(id) { Chats.shared.close(c) }
+                }
+                .keyboardShortcut("w", modifiers: [.command, .shift])
+                Divider()
+                Button("Panoramica") { Store.shared.nav = .overview }
+                    .keyboardShortcut("0")
+                Button(Store.shared.paused ? "Riprendi Beam" : "Ferma Claude") { Store.shared.togglePause() }
+            }
+        }
+
+        Settings {
+            SettingsView()
+                .environmentObject(store)
+                .frame(width: 580, height: 660)
+                .tint(BeamTheme.accent)
+        }
 
         MenuBarExtra {
-            MenuPanel().environmentObject(store)
+            MenuPanel().environmentObject(store).tint(BeamTheme.accent)
         } label: {
             Image(systemName: store.approvals.isEmpty ? (store.hubDown ? "bolt.horizontal.circle" : "bolt.horizontal.circle.fill")
                                                      : "exclamationmark.circle.fill")

@@ -253,12 +253,18 @@ bash app/build.sh        # → /Applications/Beam.app
   Chrome or hub start, and shows its "controlled by automated software" bar
   while connected. A profile is told apart by opening a marker page of the
   hub in it; `profileMap` gives Beam names to Chrome profiles.
-- **Ask**: write to Claude from the app, with the profile picked from a
-  menu. Each message runs `claude -p` (Claude Code, headless, with this
-  plugin) and streams back its text and every Beam step; the next message
-  continues the conversation. Each chat has its own Chrome window
-  (`BEAM_SESSION`). A "beam command" mode runs a `beam` line directly. Also
-  from the menu bar.
+- **Chats**: write to Claude from the app, as many chats as you like, each a
+  tab in the sidebar (⌘N new, ⌘⇧] / ⌘⇧[ next / previous, ⌘⇧W close) with its
+  own Chrome profile and window (`BEAM_SESSION`). Each message runs
+  `claude -p` (Claude Code, headless, with this plugin); the answer streams
+  in, and the browser steps fold into one line ("4 passi nel browser") that
+  opens on a click. Chats survive a restart (`~/.beam/chats.json`). The sidebar
+  shows which chat is working, waiting for you, or has answered. Also from
+  the menu bar.
+- **Overview**: what Claude is doing or waiting for, the chats, the open
+  Chrome windows with their last picture, profiles, the rules (approvals,
+  ⌥click, how changes are made) as switches, today's actions, errors and
+  downloads.
 - **Stop**: one button (window, menu bar, or ⌃⌥⌘P from any app) pauses Beam:
   every command that would touch a page is refused, pending approvals too,
   until you resume.
