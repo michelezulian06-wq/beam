@@ -219,9 +219,22 @@ final class ChatSession: ObservableObject, Identifiable {
 
     /* manda di nuovo l'ultimo messaggio (dopo un errore) */
     func retry() {
-        guard !running, let last = items.last(where: { $0.kind == .user }) else { return }
+        guard !running, items.contains(where: { $0.kind == .user }) else { return }
         items.removeAll { $0.kind == .error }
-        send(last.text, images: last.images ?? [])
+        /* i messaggi rimasti senza risposta si rimandano così come sono, non come copie */
+        let from = (items.lastIndex { $0.kind == .assistant || $0.kind == .tool }).map { $0 + 1 } ?? 0
+        let waiting = items[from...].filter { $0.kind == .user }
+        guard !waiting.isEmpty else {
+            if let last = items.last(where: { $0.kind == .user }) { send(last.text, images: last.images ?? []) }
+            return
+        }
+        var texts: [String] = [], pics: [String] = []
+        for w in waiting {
+            if !texts.contains(w.text) { texts.append(w.text) }
+            for p in w.images ?? [] where !pics.contains(p) { pics.append(p) }
+        }
+        items.removeSubrange(from...)
+        send(texts.joined(separator: "\n\n"), images: pics)
     }
 
     /* senza nemmeno passare dal controllo della modalità auto: Beam, leggere,
@@ -513,7 +526,8 @@ final class ChatSession: ObservableObject, Identifiable {
         }
         if !stopped {
             if code == 127 || stderr.contains("command not found") {
-                items.append(ChatItem(kind: .error, text: "Claude Code non trovato: controlla che `claude` funzioni nel Terminale."))
+                items.append(ChatItem(kind: .error, text: "Claude Code non trovato: controlla che `claude` funzioni nel Terminale.",
+                                      detail: "PATH di Beam: " + (ProcessInfo.processInfo.environment["PATH"] ?? "")))
             } else {
                 items.append(ChatItem(kind: .error, text: "Claude si è fermato (codice \(code)).",
                                       detail: String(stderr.suffix(600)).trimmingCharacters(in: .whitespacesAndNewlines)))

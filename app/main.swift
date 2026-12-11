@@ -212,6 +212,27 @@ enum Paths {
     }
 }
 
+extension Paths {
+    /* aperta dal Finder o da `open`, l'app ha il PATH minimo di macOS: `claude` sta
+       spesso in ~/.local/bin, che solo le shell interattive aggiungono. Lo si aggiunge
+       qui una volta, e ogni processo figlio (chat, titoli, diario, connettori) lo trova */
+    static func addClaudeToPath() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        var dirs = ["\(home)/.local/bin", "\(home)/.claude/local", "/opt/homebrew/bin", "/usr/local/bin"]
+            .filter { FileManager.default.isExecutableFile(atPath: $0 + "/claude") }
+        if dirs.isEmpty {
+            let r = Shell.run("/bin/zsh", ["-ic", "command -v claude"])
+            if let line = r.out.split(separator: "\n").last.map(String.init), line.hasPrefix("/") {
+                dirs = [(line as NSString).deletingLastPathComponent]
+            }
+        }
+        let cur = (ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+        let add = dirs.filter { !cur.contains($0) }
+        guard !add.isEmpty else { return }
+        setenv("PATH", (add + cur).joined(separator: ":"), 1)
+    }
+}
+
 enum Shell {
     @discardableResult
     static func run(_ exe: String, _ args: [String]) -> (code: Int32, out: String, err: String) {
@@ -378,6 +399,7 @@ final class Store: ObservableObject {
     func start() {
         guard !started else { return }
         started = true
+        Paths.addClaudeToPath()
         loadConfig()
         loadCredentials()
         Projects.shared.load()
@@ -792,6 +814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         /* se `claude` muore prima di leggere il messaggio, la scrittura non deve chiudere l'app */
         signal(SIGPIPE, SIG_IGN)
         HotKey.register()
+        Paths.addClaudeToPath()
         /* Esc nella chat aperta ferma la risposta, come in Claude Code */
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
             guard e.keyCode == 53, e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
