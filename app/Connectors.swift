@@ -102,10 +102,13 @@ final class Connectors: ObservableObject {
 
     /* acceso/spento su questo Mac: le altre impostazioni di Claude Code restano come sono */
     func set(_ name: String, on: Bool) {
-        let url = Connectors.settingsURL
+        /* un link (dotfiles) si scrive dove punta, senza sostituirlo con un file */
+        let url = Connectors.settingsURL.resolvingSymlinksInPath()
         var j: [String: Any] = [:]
-        if let d = try? Data(contentsOf: url) {
-            guard let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+        if FileManager.default.fileExists(atPath: url.path) {
+            /* c'è ma non si legge (permessi, JSON rotto): meglio non toccarlo che riscriverlo da zero */
+            guard let d = try? Data(contentsOf: url),
+                  let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
                 error = "Non riesco a leggere ~/.claude/settings.json: non lo tocco."
                 return
             }

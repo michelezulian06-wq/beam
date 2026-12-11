@@ -176,6 +176,12 @@ final class ChatSession: ObservableObject, Identifiable {
 
     /* mentre Claude lavora il messaggio gli arriva al passo dopo, come nel Terminale */
     private func deliver(_ prompt: String) {
+        /* dopo Ferma il processo può ancora chiudersi: il messaggio parte appena è fermo */
+        if running && stopped {
+            afterStop.append(prompt)
+            status = "Lo manda appena si è fermato"
+            return
+        }
         if running, proc?.isRunning == true {
             write(prompt)
             status = "Ha ricevuto il tuo messaggio"
@@ -185,6 +191,12 @@ final class ChatSession: ObservableObject, Identifiable {
         beginTurn()
         write(prompt)
     }
+
+    private var afterStop: [String] = []
+    /// il «result» ha detto che restano turni in coda (un messaggio arrivato mentre finiva)
+    private var expectMore = false
+    /// l'ultima volta che il processo è morto senza che lavorasse (avvio fallito)
+    private var idleDeath: Date?
 
     private func beginTurn() {
         gotResult = false
@@ -358,19 +370,26 @@ final class ChatSession: ObservableObject, Identifiable {
 
     func prewarm() {
         guard !running, ProcessInfo.processInfo.environment["BEAM_SHOT"] == nil else { return }
+        /* un avvio appena fallito non si riprova a ogni tasto premuto */
+        if let d = idleDeath, Date().timeIntervalSince(d) < 15 { return }
         ensureProcess()
         Chats.shared.trimWarm()
     }
 
     /* spegne il processo (chat chiusa, ferma da tempo, Terminale, uscita) */
-    func closeProcess() {
+    /* `now`: all'uscita dall'app, dove un attesa non arriverebbe mai: si chiude subito */
+    func closeProcess(now: Bool = false) {
         guard let p = proc else { return }
+        let wasRunning = running
         launchId += 1
         proc = nil
+        let h = stdin
         stdin = nil
         if running { finishTurn(stoppedByExit: true) }
-        try? p.standardInput.flatMap { $0 as? Pipe }?.fileHandleForWriting.close()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { if p.isRunning { p.terminate() } }
+        if now { p.terminate(); return }
+        /* prima le scritture in coda (l'interruzione di Ferma), poi la chiusura */
+        writeQueue.async { try? h?.close() }
+        DispatchQueue.global().asyncAfter(deadline: .now() + (wasRunning ? 0.5 : 2)) { if p.isRunning { p.terminate() } }
     }
 
     private var stdin: FileHandle?
@@ -470,7 +489,16 @@ final class ChatSession: ObservableObject, Identifiable {
         if !buffer.isEmpty { line(String(decoding: buffer, as: UTF8.self)); buffer = Data() }
         proc = nil
         stdin = nil
-        guard running else { return }
+        guard running else {
+            idleDeath = Date()
+            /* acceso in anticipo su una conversazione che non c'è più: la prossima volta si parte da capo */
+            if claudeSession != nil && stderr.contains("No conversation found") {
+                claudeSession = nil
+                items.append(ChatItem(kind: .info, text: "La conversazione di prima non si trova più: Claude riparte senza ricordare i messaggi precedenti"))
+                idleDeath = nil
+            }
+            return
+        }
         /* la conversazione da riprendere non c'è più: si riparte, una volta */
         if !gotResult && !stopped && claudeSession != nil && !retriedResume && stderr.contains("No conversation found") {
             retriedResume = true
@@ -514,6 +542,11 @@ final class ChatSession: ObservableObject, Identifiable {
         }
         stopped = false
         Chats.shared.save()
+        if !afterStop.isEmpty {
+            let next = afterStop.joined(separator: "\n\n")
+            afterStop = []
+            DispatchQueue.main.async { [weak self] in self?.deliver(next) }
+        }
     }
 
     private func take(_ d: Data) {
@@ -535,7 +568,7 @@ final class ChatSession: ObservableObject, Identifiable {
         if j["parent_tool_use_id"] is String { return }
         let kind = j["type"] as? String
         /* un messaggio arrivato proprio mentre finiva: Claude riparte da solo */
-        if !running, kind == "stream_event" || kind == "assistant" { beginTurn() }
+        if !running, expectMore, kind == "stream_event" || kind == "assistant" { expectMore = false; beginTurn() }
         switch kind {
         case "stream_event":
             /* il testo arriva parola per parola, come nel Terminale */
@@ -606,6 +639,7 @@ final class ChatSession: ObservableObject, Identifiable {
             status = "Ragiona"
         case "result":
             gotResult = true
+            expectMore = (j["queued_turn_count"] as? Int ?? 0) > 0
             if let s = j["session_id"] as? String { claudeSession = s }
             if let mu = j["modelUsage"] as? [String: Any] {
                 let w = mu.values.compactMap { ($0 as? [String: Any])?["contextWindow"] as? Int }.max()
@@ -741,7 +775,7 @@ final class Chats: ObservableObject {
     }
 
     /* all'uscita: ogni Claude Code acceso si spegne con l'app */
-    func closeAll() { for c in list { c.closeProcess() } }
+    func closeAll() { for c in list { c.closeProcess(now: true) } }
 
     /* al massimo 4 Claude Code accesi senza lavorare (~330 MB l'uno): restano quelli
        usati da poco; uno fermo da più di 20 minuti si spegne. La chat aperta resta accesa. */

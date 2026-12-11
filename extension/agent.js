@@ -895,12 +895,14 @@
 
   function wait(opts) {
     opts = opts || {};
-    var deadline = Date.now() + (opts.timeout || 8000);
+    var deadline = Date.now() + (opts.ms || opts.timeout || 10000);
     return new Promise(function (resolve, reject) {
       (function tick() {
         var hit = null;
         if (opts.sel) hit = document.querySelector(opts.sel);
-        else if (opts.text) hit = byText(opts.text);
+        /* a text anywhere on the page counts, not only in controls and headings */
+        else if (opts.text) hit = byText(opts.text) ||
+          ((document.body && document.body.innerText || '').toLowerCase().indexOf(String(opts.text).toLowerCase().trim()) > -1 ? document.body : null);
         else if (opts.gone) hit = document.querySelector(opts.gone) ? null : document.body;
         else if (document.readyState === 'complete') hit = document.body;
         if (hit) return resolve({ ready: true, url: location.href });

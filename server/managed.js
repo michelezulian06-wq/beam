@@ -431,9 +431,21 @@ class Managed {
   }
 
   async navigate(b, s, url) {
+    const t0 = Date.now();
     const loaded = b.waitFor('Page.loadEventFired', s.sid, LOAD_MS);
     const r = await b.call('Page.navigate', { url }, s.sid);
-    if (r.errorText) { loaded.cancel(); throw new Error('navigation failed: ' + r.errorText + ' ' + url); }
+    if (r.errorText) {
+      loaded.cancel();
+      /* a link that downloads a file "aborts" the navigation: that is a download, not an error */
+      if (/ERR_ABORTED/.test(r.errorText)) {
+        for (let i = 0; i < 10; i++) {
+          const d = (b.downloads || []).filter((x) => x.t >= t0 - 500).pop();
+          if (d) { s.navDownload = d.name; return; }
+          await sleep(100);
+        }
+      }
+      throw new Error('navigation failed: ' + r.errorText + ' ' + url);
+    }
     if (r.loaderId) await loaded; else loaded.cancel();
   }
 
@@ -980,6 +992,12 @@ class Managed {
     /* the app's timeline picture is not a use of the tab */
     if (cmd.op === 'thumb') return s0 ? this.thumb(b, s0) : null;
     if (s0) { s0.lastUsed = Date.now(); s0.lastCmd = Date.now(); }
+    /* a confirm or prompt holds the page: any call into it would hang until it
+       is answered, so say so at once */
+    if (s0 && s0.dialog && !DIALOG_FREE.has(cmd.op)) {
+      if (cmd.op === 'state') return { url: (await this.info(b, s0).catch(() => ({}))).url, dialog: s0.dialog, note: dialogMsg(s0.dialog) };
+      throw new Error(dialogMsg(s0.dialog));
+    }
 
     switch (cmd.op) {
       case 'ping':
@@ -990,13 +1008,13 @@ class Managed {
         const s = await this.tabFor(b, sname, cmd.url, { fresh: cmd.new === true, incognito: cmd.incognito === true ? true : undefined });
         await this.remember(b, s);
         if (cmd.focus && b.visible) await b.call('Target.activateTarget', { targetId: s.targetId });
-        return Object.assign(await this.info(b, s), { session: sname, managed: name, incognito: s.incognito });
+        return Object.assign(await this.info(b, s), { session: sname, managed: name, incognito: s.incognito }, downloaded(s));
       }
       case 'nav': {
         const s = await this.session(b, sname);
         await this.navigate(b, s, cmd.url);
         await this.remember(b, s);
-        return { url: (await this.info(b, s)).url };
+        return Object.assign({ url: (await this.info(b, s)).url }, downloaded(s));
       }
       case 'reload': {
         const s = await this.session(b, sname);
@@ -1012,7 +1030,23 @@ class Managed {
         if (!e) throw new Error('no page to go ' + cmd.op + ' to');
         const loaded = b.waitFor('Page.loadEventFired', s.sid, LOAD_MS);
         await b.call('Page.navigateToHistoryEntry', { entryId: e.id }, s.sid);
-        await loaded.catch(() => {});
+        /* a page restored from the back/forward cache fires no load event:
+           it is done when it shows the entry's url, fully loaded */
+        let settled = false;
+        const ready = (async () => {
+          const until = Date.now() + LOAD_MS;
+          while (!settled && Date.now() < until) {
+            await sleep(100);
+            try {
+              const r = await b.call('Runtime.evaluate', { expression: 'location.href + "\\n" + document.readyState', returnByValue: true }, s.sid, 2000);
+              const [href, st] = String(r.result.value || '').split('\n');
+              if (href === e.url && st === 'complete') return;
+            } catch (err) {}
+          }
+        })();
+        await Promise.race([loaded.catch(() => {}), ready]);
+        settled = true;
+        loaded.cancel();
         return { url: (await this.info(b, s)).url };
       }
       case 'tabs': {
@@ -1132,6 +1166,16 @@ class Managed {
 
 /* --------------------------------------------------------------- helpers */
 
+/* the url was a file: say so (once) instead of a failed navigation */
+function downloaded(s) {
+  const n = s.navDownload;
+  if (!n) return {};
+  s.navDownload = null;
+  return { download: n, note: 'the link downloads a file instead of opening a page: `beam downloads --wait` gives its path' };
+}
+
+const DIALOG_FREE = new Set(['dialog', 'end', 'close', 'sessions', 'tabs', 'info', 'use', 'ping', 'focus']);
+
 function dialogMsg(d) {
   return 'a ' + d.type + ' dialog is open: "' + String(d.message).slice(0, 200) +
     '". Answer it with `beam dialog accept` or `beam dialog dismiss` (--text for a prompt)';
@@ -1245,6 +1289,10 @@ function connect(url) {
         if (m.error) p.rej(new Error(p.method + ': ' + m.error.message));
         else p.res(m.result);
         return;
+      }
+      /* answered by the person in the window: the page is free again */
+      if (m.method === 'Page.javascriptDialogClosed' && m.sessionId) {
+        for (const s of (b.sessions || new Map()).values()) if (s.sid === m.sessionId) s.dialog = null;
       }
       if (m.method === 'Page.javascriptDialogOpening' && m.sessionId) {
         /* alerts and leave-page prompts are answered here; a confirm or a

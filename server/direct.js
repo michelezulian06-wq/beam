@@ -86,7 +86,10 @@ class Direct extends Managed {
   async browser(force) {
     if (this.b && this.b.ws.readyState === 1) return this.b;
     if (!this.connecting) {
-      if (!force && Date.now() - this.failedAt < RETRY_MS && this.lastError) throw new Error(this.lastError);
+      /* the pause after a refusal ends early when Chrome restarted since (a new port file) */
+      let restarted = false;
+      try { restarted = fs.statSync(this.portFile()).mtimeMs > this.failedAt; } catch (e) {}
+      if (!force && !restarted && Date.now() - this.failedAt < RETRY_MS && this.lastError) throw new Error(this.lastError);
       this.connecting = this.open().finally(() => { this.connecting = null; });
     }
     /* the request stays up until the person answers; a command waits a minute for it */
@@ -125,6 +128,8 @@ class Direct extends Managed {
     b.nextTab = 1;
     b.lastUsed = Date.now();
     b.ws.addEventListener('close', () => {
+      /* a command still running on this old connection must not rewrite the file */
+      b.sessions.dead = true;
       if (this.b === b) { this.b = null; this.contexts.clear(); }
     });
     /* a profile whose last window closes loses its context */
@@ -133,8 +138,10 @@ class Direct extends Managed {
        for the events, so `beam downloads` can say where a file went */
     this.watchDownloads(b, false);
     await this.downloadEvents(b, null, 'Default');
-    this.b = b;
+    /* the sessions of before first: a command must not find an empty map and
+       open a window (and save a file) while they are being taken back */
     await this.readopt(b);
+    this.b = b;
     if (this.pickerOn()) this.startPicker(b).catch(() => {});
     return b;
   }
@@ -150,7 +157,7 @@ class Direct extends Managed {
     }
     const pages = new Set(targets.filter((t) => t.type === 'page').map((t) => t.targetId));
     for (const [name, saved] of b.sessions.stored()) {
-      if (!pages.has(saved.targetId)) continue;
+      if (!pages.has(saved.targetId) || b.sessions.has(name)) continue;
       const s = { targetId: saved.targetId, dir: saved.dir, own: !!saved.own, lastUsed: saved.lastUsed || Date.now() };
       try { await this.attach(b, s); await this.remember(b, s); b.sessions.set(name, s); } catch (e) {}
     }
@@ -544,7 +551,7 @@ class SavedSessions extends Map {
   set(k, v) { super.set(k, v); this.save(); return this; }
   delete(k) { const r = super.delete(k); this.save(); return r; }
   save() {
-    if (!this.file) return;
+    if (!this.file || this.dead) return;
     const out = {};
     for (const [k, s] of this) if (!s.incognito) out[k] = { targetId: s.targetId, dir: s.dir, own: !!s.own, lastUsed: s.lastUsed };
     try { fs.writeFileSync(this.file + '.tmp', JSON.stringify(out)); fs.renameSync(this.file + '.tmp', this.file); } catch (e) {}

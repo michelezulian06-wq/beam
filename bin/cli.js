@@ -298,7 +298,7 @@ async function main(argvIn, io) {
         case 'set': cmd.map = JSON.parse(readArg(positional[0])); break;
         case 'do': {
           const parsed = JSON.parse(readArg(positional[0]));
-          cmd.steps = Array.isArray(parsed) ? parsed : parsed.steps;
+          cmd.steps = (Array.isArray(parsed) ? parsed : parsed.steps || []).map(shortStep);
           break;
         }
         case 'viewport': {
@@ -327,6 +327,11 @@ async function main(argvIn, io) {
           if (cmd.method != null) cmd.method = String(cmd.method).toUpperCase();
           if (opts.out) { cmd.max = 1e9; delete cmd.out; }
           cmd.timeout = 60000;
+          break;
+        case 'wait':
+          /* --timeout is how long the page waits; the hub gives it some more */
+          cmd.ms = Number(opts.timeout) > 0 ? Number(opts.timeout) : 10000;
+          cmd.timeout = cmd.ms + 10000;
           break;
         case 'downloads':
           if (cmd.wait === true) cmd.wait = 60;
@@ -552,6 +557,7 @@ async function main(argvIn, io) {
         return lines.join('\n');
       }
       if (op === 'state') {
+        if (r.dialog) return [r.url || '', r.note].join('\n');
         return [`${r.title}`, `${r.url}`].concat((r.msgs || []).map((m) => `message: ${m}`), (r.invalid || []).map((m) => `invalid: ${m}`),
           (r.dialogs || []).map((m) => `dialog: ${m}`), (r.blockers || []).map((m) => `⚠ ${m} on the page`),
           r.fields ? ['', JSON.stringify(r.fields, null, 2)] : []).join('\n');
@@ -561,7 +567,10 @@ async function main(argvIn, io) {
         const off = r.asked && (r.width !== r.asked.width || (r.asked.height != null && r.height !== r.asked.height));
         return `viewport ${r.width}×${r.height}` + (r.zoom !== 1 ? ` · zoom ${r.zoom}` : '') +
           ` · window ${r.window.width}×${r.window.height}` +
-          (off ? `\nasked ${r.asked.width}${r.asked.height != null ? '×' + r.asked.height : ''}: Chrome would not size the window to it` : '');
+          (!off ? '' : r.window.width === r.asked.width
+            /* the window is right: the page has no <meta name=viewport>, so like a phone it lays out wider */
+            ? `\nthe page has no mobile viewport tag: like a phone, it lays out ${r.width} px wide inside the ${r.asked.width} px screen`
+            : `\nasked ${r.asked.width}${r.asked.height != null ? '×' + r.asked.height : ''}: Chrome would not size the window to it`);
       }
       if (op === 'drag') {
         return `dragged ${r.dragged} → ${r.to} · ${r.mode}` +
@@ -777,6 +786,23 @@ async function main(argvIn, io) {
     __err(String(e && e.message || e));
     return 1;
   }
+}
+
+/* the short form of a step: {"click":"text=Salva"}, {"fill":["label=Nome","Anna"]},
+   {"wait":{"text":"Salvato"}}, {"press":"Enter"} — the same as {"op":…} */
+function shortStep(x) {
+  if (!x || typeof x !== 'object' || x.op) return x;
+  const keys = Object.keys(x);
+  const op = keys.find((k) => ['click', 'hover', 'fill', 'select', 'check', 'press', 'wait', 'scroll', 'set', 'upload', 'drag', 'nav'].includes(k));
+  if (!op) return x;
+  const v = x[op];
+  const rest = Object.assign({}, x); delete rest[op];
+  let step;
+  if (Array.isArray(v)) {
+    step = op === 'press' ? { key: v[0], target: v[1] } : op === 'drag' ? { target: v[0], to: v[1] } : { target: v[0], value: v[1] };
+  } else if (v && typeof v === 'object') step = op === 'set' ? { map: v } : v;
+  else step = op === 'press' ? { key: v } : op === 'wait' ? { sel: v } : op === 'scroll' ? { sel: v } : op === 'nav' ? { url: v } : { target: v };
+  return Object.assign({ op }, step, rest);
 }
 
 module.exports = { main, VERSION };

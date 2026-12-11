@@ -880,6 +880,17 @@ enum SelfTest {
         while c.running && Date().timeIntervalSince(t0) < 15 { try? await Task.sleep(nanoseconds: 50_000_000) }
         print(String(format: "interrotto dopo %.1f s, processo ancora acceso: %@, ultima riga: %@", Date().timeIntervalSince(t0),
                      c.isWarm ? "sì" : "no", c.items.last?.text ?? "—"))
+        /* Ferma e subito un messaggio: deve arrivare, non perdersi */
+        let t1 = Date()
+        c.send("Conta da 1 a 3000, un numero per riga, senza altro testo.")
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
+        c.stop()
+        c.send("Rispondi solo: dopo")
+        while Date().timeIntervalSince(t1) < 40 {
+            if !c.running, c.lastAnswer?.lowercased().hasPrefix("dopo") == true { break }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        print(String(format: "messaggio subito dopo Ferma: %@ (%.1f s)", c.lastAnswer?.lowercased().hasPrefix("dopo") == true ? "arrivato" : "PERSO: \(c.lastAnswer ?? "—")", Date().timeIntervalSince(t1)))
         let d = await timed("Rispondi solo: tre")
         print(String(format: "dopo l'interruzione: prima parola %.2f s — %@", d.0 ?? -1, c.lastAnswer ?? "—"))
         c.closeProcess()
