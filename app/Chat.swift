@@ -553,7 +553,13 @@ final class ChatSession: ObservableObject, Identifiable {
             }
         case "system":
             if let s = j["session_id"] as? String { claudeSession = s }
-            if j["subtype"] as? String == "init", let m = j["model"] as? String { modelUsed = m }
+            if j["subtype"] as? String == "init", let m = j["model"] as? String {
+                modelUsed = m
+                /* la finestra di contesto del modello, imparata da una risposta di prima:
+                   senza, il cerchio farebbe i conti su un numero sbagliato fino alla fine */
+                let known = UserDefaults.standard.integer(forKey: "ctxWindow." + m)
+                if known > 0 { contextWindow = known }
+            }
             if j["subtype"] as? String == "status" {
                 if j["status"] as? String == "compacting" { status = "Compatta la conversazione" }
             }
@@ -602,6 +608,12 @@ final class ChatSession: ObservableObject, Identifiable {
             if let mu = j["modelUsage"] as? [String: Any] {
                 let w = mu.values.compactMap { ($0 as? [String: Any])?["contextWindow"] as? Int }.max()
                 if let w, w > 0 { contextWindow = w }
+                for (m, v) in mu {
+                    if let cw = (v as? [String: Any])?["contextWindow"] as? Int, cw > 0 {
+                        UserDefaults.standard.set(cw, forKey: "ctxWindow." + m)
+                        if let used = modelUsed, m.hasPrefix(used) || used.hasPrefix(m) { UserDefaults.standard.set(cw, forKey: "ctxWindow." + used) }
+                    }
+                }
             }
             if (j["is_error"] as? Bool) == true {
                 items.append(ChatItem(kind: .error, text: (j["result"] as? String) ?? "Errore", detail: j["subtype"] as? String))

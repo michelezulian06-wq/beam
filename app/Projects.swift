@@ -554,8 +554,10 @@ struct ContextMeter: View {
     @State private var open = false
     var body: some View {
         if let used = chat.contextUsed {
-            let window = chat.contextWindow ?? 200_000
-            let f = min(1, Double(used) / Double(window))
+            /* finché non si sa la finestra del modello: i token, non una percentuale inventata */
+            let window = chat.contextWindow ?? 0
+            let f = window > 0 ? min(1, Double(used) / Double(window)) : 0
+            let label = window > 0 ? "\(Int(f * 100))%" : "\(used / 1000)k"
             Button { open.toggle() } label: {
                 HStack(spacing: 5) {
                     ZStack {
@@ -566,7 +568,7 @@ struct ContextMeter: View {
                             .rotationEffect(.degrees(-90))
                     }
                     .frame(width: 13, height: 13)
-                    Text("\(Int(f * 100))%").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(label).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
                 .contentShape(Rectangle())
             }
@@ -575,14 +577,15 @@ struct ContextMeter: View {
             .popover(isPresented: $open, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Contesto").font(.headline)
-                    Text("\(used / 1000)k di \(window / 1000)k token usati (\(Int(f * 100))%). Quando si riempie, Claude compatta da solo; puoi farlo prima per alleggerire la conversazione.")
+                    Text((window > 0 ? "\(used / 1000)k di \(window / 1000)k token usati (\(Int(f * 100))%)." : "\(used / 1000)k token usati.") +
+                         " Una parte c'è già dal primo messaggio: le istruzioni di Claude Code, i connettori e le skill, il CLAUDE.md della cartella. Quando si riempie, Claude compatta da solo; puoi farlo prima per alleggerire la conversazione.")
                         .font(.callout).foregroundStyle(.secondary).frame(width: 260, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Compatta la conversazione") { open = false; chat.compact() }.disabled(chat.running)
                 }
                 .padding(14)
             }
-            .help("Contesto usato: \(Int(f * 100))%. Clic per compattare la conversazione.")
+            .help("Contesto usato: \(label). Clic per compattare la conversazione.")
         }
     }
 }
