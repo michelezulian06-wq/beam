@@ -14,13 +14,15 @@ struct OverviewView: View {
     @EnvironmentObject var store: Store
     @State private var editing: Project?
     @State private var editingIsNew = false
+    @State private var files: [String] = []
+    @State private var dropping = false
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 30) {
                 HubWarning()
                 StatusStrip()
-                NewChatCard()
+                NewChatCard(files: $files, dropping: dropping)
                 if !store.approvals.isEmpty {
                     VStack(alignment: .leading, spacing: 10) {
                         PanelHeader("Tocca a te", count: store.approvals.count)
@@ -38,6 +40,7 @@ struct OverviewView: View {
         }
         .navigationTitle("Panoramica")
         .navigationSubtitle("")
+        .onDrop(of: [.fileURL, .image], isTargeted: $dropping) { Attach.drop($0) { p in if !files.contains(p) { files.append(p) } } }
         .sheet(item: $editing) { pr in ProjectEditor(project: pr, isNew: editingIsNew).environmentObject(store) }
     }
 }
@@ -143,6 +146,8 @@ struct StatusStrip: View {
 struct NewChatCard: View {
     @EnvironmentObject var store: Store
     @ObservedObject var projects = Projects.shared
+    @Binding var files: [String]
+    var dropping = false
     @State private var text = ""
     @State private var projectId: UUID?
     @FocusState private var focused: Bool
@@ -157,13 +162,35 @@ struct NewChatCard: View {
                 .lineLimit(1...6)
                 .focused($focused)
                 .onSubmit(start)
+            if !files.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(files, id: \.self) { f in
+                            HStack(spacing: 6) {
+                                if Attach.isImage(f), let img = NSImage(contentsOfFile: f) {
+                                    Image(nsImage: img).resizable().scaledToFill().frame(width: 22, height: 22)
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                } else {
+                                    Image(systemName: Attach.isFolder(f) ? "folder" : "doc").foregroundStyle(.secondary)
+                                }
+                                Text(URL(fileURLWithPath: f).lastPathComponent).lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                                Button { files.removeAll { $0 == f } } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                            }
+                            .font(.callout)
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(Capsule().fill(Color.primary.opacity(0.07)))
+                        }
+                    }
+                }
+            }
             HStack(spacing: 10) {
                 Menu {
                     Button("Nessun progetto") { projectId = nil }
                     if !projects.list.isEmpty { Divider() }
                     ForEach(projects.list) { pr in Button(pr.name) { projectId = pr.id } }
                 } label: {
-                    Label(project?.name ?? "Nessun progetto", systemImage: project == nil ? "tray" : "folder")
+                    Label(project?.name ?? "Nessun progetto", systemImage: project == nil ? "tray" : "folder.fill")
                 }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("Il progetto dà a Claude cartella, profilo, siti e note")
@@ -172,16 +199,17 @@ struct NewChatCard: View {
                         .lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
-                Text("Invio per mandare").font(.caption).foregroundStyle(.tertiary)
+                Text(files.isEmpty ? "Trascina qui file o foto · Invio per mandare" : "Invio per mandare").font(.caption).foregroundStyle(.tertiary)
                 Button(action: start) { Image(systemName: "arrow.up").font(.body.weight(.semibold)) }
                     .buttonStyle(.borderedProminent).tint(BeamTheme.deep).clipShape(Circle())
-                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.paused)
+                    .disabled((text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty) || store.paused)
                     .help(store.paused ? "Beam è in pausa" : "Nuova chat con questo messaggio")
             }
         }
         .padding(18)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(BeamTheme.panel))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? BeamTheme.accent.opacity(0.5) : BeamTheme.line))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .stroke(dropping ? BeamTheme.accent : focused ? BeamTheme.accent.opacity(0.5) : BeamTheme.line, lineWidth: dropping ? 2 : 1))
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
         .onAppear { focused = true }
@@ -189,10 +217,12 @@ struct NewChatCard: View {
 
     func start() {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !t.isEmpty, !store.paused else { return }
+        guard !t.isEmpty || !files.isEmpty, !store.paused else { return }
         let c = Chats.shared.new(project: project)
+        let f = files
         text = ""
-        c.send(t)
+        files = []
+        c.send(t, images: f)
     }
 }
 
@@ -239,7 +269,7 @@ struct ProjectCard: View {
         let running = chats.list.contains { $0.projectId == project.id && $0.running }
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent)
+                Image(systemName: "folder.fill").foregroundStyle(project.color)
                 Text(project.name).font(.headline).lineLimit(1)
                 if running { BeamDot(size: 7) }
                 Spacer(minLength: 4)
@@ -284,8 +314,9 @@ struct ChatAvatar: View {
     var size: CGFloat = 24
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if let p = chat.target {
-                Avatar(p: p, size: size, live: false)
+            if let pr = chat.project {
+                Circle().fill(pr.color).frame(width: size, height: size)
+                    .overlay(Text(pr.initial).font(.system(size: size * 0.46, weight: .semibold)).foregroundStyle(.white))
             } else {
                 Circle().fill(BeamTheme.panel).frame(width: size, height: size)
                     .overlay(Image(systemName: "text.bubble").font(.system(size: size * 0.42)).foregroundStyle(.secondary))
@@ -312,13 +343,10 @@ struct ChatAvatar: View {
 struct WindowsPanel: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            PanelHeader("Finestre aperte", count: store.sessions.count)
-            if store.sessions.isEmpty {
-                Text("Nessuna. Quando Claude lavora nel browser, qui vedi la sua pagina.")
-                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    .beamPanel()
-            } else {
+        /* zero finestre lo dice già la striscia in alto */
+        if !store.sessions.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                PanelHeader("Finestre aperte", count: store.sessions.count)
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 14)], spacing: 14) {
                     ForEach(store.sessions) { WindowCard(s: $0) }
                 }
@@ -536,7 +564,7 @@ struct ProjectTile: View {
         let mine = chats.list.filter { $0.projectId == project.id }.sorted { $0.updated > $1.updated }
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent)
+                Image(systemName: "folder.fill").foregroundStyle(project.color)
                 Text(project.name).font(.headline).lineLimit(1)
                 if mine.contains(where: \.running) { BeamDot(size: 7) }
                 Spacer(minLength: 4)
@@ -620,6 +648,8 @@ struct OpenChatCard: View {
     @ObservedObject var chat: ChatSession
     let index: Int
     @State private var hover = false
+    @State private var renaming = false
+    @State private var renameText = ""
 
     var body: some View {
         HStack(spacing: 11) {
@@ -656,12 +686,14 @@ struct OpenChatCard: View {
         .contentShape(Rectangle())
         .onHover { hover = $0 }
         .onTapGesture { store.nav = .chat(chat.id) }
-        .contextMenu {
-            if let w = chat.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
-            if chat.running { Button("Ferma la risposta") { chat.stop() } }
-            Button("Apri nel Terminale") { TerminalBridge.open(chat) }.disabled(chat.running)
-            Divider()
-            Button("Chiudi la chat") { Chats.shared.close(chat) }
+        .contextMenu { ChatMenu(chat: chat, rename: { renameText = chat.title; renaming = true }) }
+        .alert("Rinomina la chat", isPresented: $renaming) {
+            TextField("Titolo", text: $renameText)
+            Button("Rinomina") {
+                let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { chat.title = t; Chats.shared.save() }
+            }
+            Button("Annulla", role: .cancel) {}
         }
     }
 }

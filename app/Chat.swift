@@ -521,6 +521,30 @@ final class ChatSession: ObservableObject, Identifiable {
     }
 
     /* fine di una risposta: l'evento «result», o il processo che esce a metà */
+    /* il titolo è ancora la prima frase tagliata: Haiku ne fa uno breve, una volta */
+    private var titleAsked = false
+    private func shortTitle() {
+        guard !titleAsked, !Paths.dryRun, items.filter({ $0.kind == .user }).count == 1,
+              let first = items.first(where: { $0.kind == .user }) else { return }
+        titleAsked = true
+        let auto = title
+        let answer = (lastAnswer ?? "").prefix(400)
+        let ask = "Dai un titolo di 2-5 parole, nella lingua della richiesta, senza virgolette né punto finale, a questa conversazione. " +
+            "Rispondi solo con il titolo.\n\nRichiesta: " + String(first.text.prefix(700)) + (answer.isEmpty ? "" : "\n\nRisposta: " + answer)
+        Task.detached {
+            let r = Shell.run("/bin/zsh", ["-lc", "cd ~ && claude -p --model haiku --no-session-persistence --strict-mcp-config --tools '' --disable-slash-commands --setting-sources '' \"$1\"", "beam", ask])
+            let t = r.out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.last { !$0.isEmpty }?
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'«»*#.")) ?? ""
+            guard r.code == 0, !t.isEmpty, t.count <= 60 else { return }
+            await MainActor.run {
+                /* rinominata a mano nel frattempo: resta com'è */
+                guard self.title == auto else { return }
+                self.title = t
+                Chats.shared.save()
+            }
+        }
+    }
+
     private func finishTurn(stoppedByExit: Bool = false) {
         /* un passo rimasto a metà non è riuscito */
         for i in items.indices where items[i].kind == .tool && !items[i].done {
@@ -528,6 +552,7 @@ final class ChatSession: ObservableObject, Identifiable {
             if stopped || stoppedByExit { items[i].ok = false; items[i].detail = items[i].detail ?? "interrotto" }
         }
         if stopped { items.append(ChatItem(kind: .info, text: "Fermato da te")) }
+        else { shortTitle() }
         /* un testo iniziato e mai finito (interruzione) resta com'è; quelli vuoti spariscono */
         items.removeAll { $0.kind == .assistant && $0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         streamed = []
@@ -892,6 +917,10 @@ enum Attach {
     }
 
     static func drop(_ providers: [NSItemProvider], into chat: ChatSession) -> Bool {
+        drop(providers) { path in if !chat.attachments.contains(path) { chat.attachments.append(path) } }
+    }
+
+    static func drop(_ providers: [NSItemProvider], add: @escaping @MainActor (String) -> Void) -> Bool {
         var any = false
         for p in providers {
             if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -900,7 +929,7 @@ enum Attach {
                     guard let url else { return }
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            if let path = add(file: url), !chat.attachments.contains(path) { chat.attachments.append(path) }
+                            if let path = Attach.add(file: url) { add(path) }
                         }
                     }
                 }
@@ -908,7 +937,7 @@ enum Attach {
                 any = true
                 _ = p.loadObject(ofClass: NSImage.self) { obj, _ in
                     guard let img = obj as? NSImage else { return }
-                    DispatchQueue.main.async { MainActor.assumeIsolated { if let path = save(img) { chat.attachments.append(path) } } }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { if let path = save(img) { add(path) } } }
                 }
             }
         }
@@ -1044,6 +1073,7 @@ struct ChatView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            ChatTabs(current: chat.id)
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
@@ -1732,5 +1762,103 @@ struct PicksBar: View {
             Button { store.clearPicks() } label: { Image(systemName: "xmark.circle.fill") }
                 .buttonStyle(.borderless).foregroundStyle(.secondary).help("Togli gli elementi indicati")
         }
+    }
+}
+
+// MARK: - Schede delle chat, in cima a ogni chat
+
+struct ChatTabs: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var chats = Chats.shared
+    let current: UUID
+
+    var body: some View {
+        HStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(chats.list) { c in ChatTab(chat: c, selected: c.id == current).id(c.id) }
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                }
+                .onAppear { proxy.scrollTo(current, anchor: .center) }
+            }
+            Button { Chats.shared.new(profile: chats.get(current)?.profile, project: chats.get(current)?.project) } label: {
+                Image(systemName: "plus").frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless).help("Nuova chat (⌘N)")
+            .padding(.trailing, 10)
+        }
+        .background(Color.primary.opacity(0.025))
+        .overlay(alignment: .bottom) { Rectangle().fill(BeamTheme.line).frame(height: 1) }
+    }
+}
+
+struct ChatTab: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var chat: ChatSession
+    let selected: Bool
+    @State private var hover = false
+    @State private var renaming = false
+    @State private var renameText = ""
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ChatAvatar(chat: chat, size: 16)
+            Text(chat.title).lineLimit(1).frame(maxWidth: 170, alignment: .leading)
+                .fontWeight(chat.unread && !selected ? .semibold : .regular)
+            Group {
+                if hover && !chat.running {
+                    Button { Chats.shared.close(chat) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)) }
+                        .buttonStyle(.borderless).help("Chiudi la chat")
+                } else if chat.unread && !selected {
+                    Circle().fill(BeamTheme.accent).frame(width: 6, height: 6)
+                } else {
+                    Color.clear
+                }
+            }
+            .frame(width: 12, height: 12)
+        }
+        .font(.callout)
+        .foregroundStyle(selected ? .primary : .secondary)
+        .padding(.leading, 9).padding(.trailing, 6).padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(selected ? Color.primary.opacity(0.10) : hover ? Color.primary.opacity(0.05) : .clear))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture { store.nav = .chat(chat.id) }
+        .help(chat.title)
+        .contextMenu { ChatMenu(chat: chat, rename: { renameText = chat.title; renaming = true }) }
+        .alert("Rinomina la chat", isPresented: $renaming) {
+            TextField("Titolo", text: $renameText)
+            Button("Rinomina") {
+                let t = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { chat.title = t; Chats.shared.save() }
+            }
+            Button("Annulla", role: .cancel) {}
+        }
+    }
+}
+
+/* le azioni su una chat, uguali nelle schede e nelle card della Panoramica */
+struct ChatMenu: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var projects = Projects.shared
+    @ObservedObject var chat: ChatSession
+    var rename: () -> Void
+    var body: some View {
+        if let w = chat.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
+        if chat.running { Button("Ferma la risposta") { chat.stop() } }
+        Button("Rinomina…", action: rename)
+        Button("Apri nel Terminale") { TerminalBridge.open(chat) }.disabled(chat.running)
+        Menu("Sposta nel progetto") {
+            ForEach(projects.list) { pr in
+                Button(pr.name) { chat.projectId = pr.id; Chats.shared.save() }.disabled(chat.projectId == pr.id)
+            }
+            if !projects.list.isEmpty { Divider() }
+            Button("Nessun progetto") { chat.projectId = nil; Chats.shared.save() }.disabled(chat.projectId == nil)
+        }
+        Divider()
+        Button("Chiudi la chat") { Chats.shared.close(chat) }
     }
 }

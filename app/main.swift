@@ -791,6 +791,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         /* se `claude` muore prima di leggere il messaggio, la scrittura non deve chiudere l'app */
         signal(SIGPIPE, SIG_IGN)
         HotKey.register()
+        /* Esc nella chat aperta ferma la risposta, come in Claude Code */
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard e.keyCode == 53, e.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                  let w = e.window, w.identifier?.rawValue.hasPrefix("main") == true, w.attachedSheet == nil,
+                  case .chat(let id) = Store.shared.nav, let c = Chats.shared.get(id), c.running else { return e }
+            c.stop()
+            return nil
+        }
         Task { @MainActor in Store.shared.start() }
         if let dir = ProcessInfo.processInfo.environment["BEAM_SHOT"] { Task { @MainActor in await Snapshot.run(dir) } }
         if ProcessInfo.processInfo.environment["BEAM_SELFTEST"] != nil { Task { @MainActor in await SelfTest.run() } }
@@ -1221,6 +1229,8 @@ struct RootView: View {
             .onAppear { store.openMain = { openWindow(id: "main") } }
             .toolbar {
                 ToolbarItem(placement: .navigation) {
+                    /* niente da fermare: resta solo la scorciatoia */
+                    if store.paused || chats.list.contains(where: { $0.running }) || !store.sessions.isEmpty {
                     Button { store.togglePause() } label: {
                         Label(store.paused ? "Riprendi" : "Ferma Claude", systemImage: store.paused ? "play.fill" : "stop.fill")
                             .labelStyle(.titleAndIcon)
@@ -1228,6 +1238,7 @@ struct RootView: View {
                     .tint(store.paused ? BeamTheme.fine : BeamTheme.stop)
                     .help(store.paused ? "Riprendi Beam (\(HotKey.label))" : "Ferma subito ogni comando di Claude nel browser (\(HotKey.label), anche da un'altra app)")
                     .disabled(store.hubDown || store.oldHub != nil)
+                    }
                 }
             }
         }
@@ -1461,12 +1472,20 @@ struct CredentialsView: View {
 
 // MARK: Impostazioni
 
+extension SettingsView {
+    func checkNotify() async {
+        let s = await UNUserNotificationCenter.current().notificationSettings()
+        notifyOn = s.authorizationStatus == .authorized || s.authorizationStatus == .provisional
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var loginItem = LoginItem.enabled
     @State private var nodeFound = ""
 
     @State private var diskFull = DiskAccess.full
+    @State private var notifyOn: Bool?
 
     var body: some View {
         Form {
@@ -1478,6 +1497,18 @@ struct SettingsView: View {
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in diskFull = DiskAccess.full }
+                LabeledContent("Notifiche") {
+                    HStack {
+                        Text(notifyOn == nil ? "…" : notifyOn! ? "attive" : "spente").foregroundStyle(notifyOn == false ? BeamTheme.wait : BeamTheme.fine)
+                        if notifyOn == false {
+                            Button("Apri Impostazioni") {
+                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=" + (Bundle.main.bundleIdentifier ?? ""))!)
+                            }.controlSize(.small)
+                        }
+                    }
+                }
+                .task { await checkNotify() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in Task { await checkNotify() } }
             } header: { Text("Chat con Claude") } footer: {
                 Text("Claude parte dalla cartella Inizio, con la tua memoria, i tuoi CLAUDE.md e i tuoi strumenti, nella modalità auto come nel Terminale: le cose sicure le fa da solo, quelle rischiose te le chiede nella chat. Con l'accesso completo macOS non chiede più il permesso per Foto, Musica, Documenti…")
                     .font(.caption).foregroundStyle(.secondary)

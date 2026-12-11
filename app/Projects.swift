@@ -22,6 +22,15 @@ struct Project: Codable, Identifiable, Hashable {
 
     init(name: String) { self.name = name }
 
+    /* un colore suo, sempre lo stesso, per riconoscere le sue chat a colpo d'occhio */
+    static let palette: [UInt32] = [0x3B82F6, 0xF97316, 0x10B981, 0xA855F7, 0xEF4444, 0x14B8A6, 0xEAB308, 0xEC4899, 0x6366F1, 0x84CC16]
+    var color: Color {
+        let h = id.uuidString.unicodeScalars.reduce(UInt32(5381)) { ($0 &* 33) &+ $1.value }
+        let v = Project.palette[Int(h % UInt32(Project.palette.count))]
+        return Color(red: Double(v >> 16 & 0xFF) / 255, green: Double(v >> 8 & 0xFF) / 255, blue: Double(v & 0xFF) / 255)
+    }
+    var initial: String { String(name.trimmingCharacters(in: .whitespaces).prefix(1)).uppercased() }
+
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
