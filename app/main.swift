@@ -1155,9 +1155,6 @@ struct RootView: View {
                     .badge(store.approvals.count)
                     .tag(Nav.overview)
 
-                /* le chat aperte, sotto la panoramica: di ogni progetto, nell'ordine di ⌘1…9 */
-                ForEach(chats.list) { c in chatRow(c).padding(.leading, 8) }
-
                 Label("Progetti", systemImage: "folder")
                     .badge(projects.list.count)
                     .tag(Nav.projects)

@@ -28,6 +28,7 @@ struct OverviewView: View {
                     }
                 }
                 if !store.picks.isEmpty { PicksPanel() }
+                OpenChatsPanel()
                 ProjectsPanel { pr, isNew in editingIsNew = isNew; editing = pr }
                 WindowsPanel()
             }
@@ -596,5 +597,71 @@ struct ProjectTile: View {
             Text(text).lineLimit(1).truncationMode(.middle)
         }
         .font(.callout).foregroundStyle(.secondary)
+    }
+}
+
+/* le chat aperte, nell'ordine di ⌘1…9: un clic e ci sei */
+struct OpenChatsPanel: View {
+    @ObservedObject var chats = Chats.shared
+    var body: some View {
+        if !chats.list.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                PanelHeader(title: "Chat aperte", count: chats.list.count) { EmptyView() }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 12)], spacing: 12) {
+                    ForEach(Array(chats.list.enumerated()), id: \.element.id) { i, c in OpenChatCard(chat: c, index: i) }
+                }
+            }
+        }
+    }
+}
+
+struct OpenChatCard: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var chat: ChatSession
+    let index: Int
+    @State private var hover = false
+
+    var body: some View {
+        HStack(spacing: 11) {
+            ChatAvatar(chat: chat, size: 28)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(chat.title).lineLimit(1).fontWeight(chat.unread ? .semibold : .regular)
+                Group {
+                    if chat.waitingApproval {
+                        Text("aspetta te").foregroundStyle(BeamTheme.wait)
+                    } else if chat.running {
+                        Text(chat.status.isEmpty ? "lavora" : chat.status)
+                    } else {
+                        Text([chat.projectId.flatMap { Projects.shared.get($0)?.name } ?? chat.target?.name,
+                              chat.isEmpty ? "nuova" : agoText(chat.updated)].compactMap { $0 }.joined(separator: " · "))
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            Spacer(minLength: 4)
+            if hover && !chat.running {
+                Button { Chats.shared.close(chat) } label: { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)) }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help("Chiudi la chat (e la sua finestra di Chrome)")
+            } else if chat.unread {
+                Circle().fill(BeamTheme.accent).frame(width: 8, height: 8)
+            } else if index < 9 {
+                Text("⌘\(index + 1)").font(.caption.monospacedDigit()).foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(BeamTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+            .stroke(chat.waitingApproval ? BeamTheme.wait.opacity(0.6) : hover ? BeamTheme.accent.opacity(0.4) : BeamTheme.line))
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+        .onTapGesture { store.nav = .chat(chat.id) }
+        .contextMenu {
+            if let w = chat.window { Button("Mostra la finestra di Chrome") { store.focusSession(w) } }
+            if chat.running { Button("Ferma la risposta") { chat.stop() } }
+            Button("Apri nel Terminale") { TerminalBridge.open(chat) }.disabled(chat.running)
+            Divider()
+            Button("Chiudi la chat") { Chats.shared.close(chat) }
+        }
     }
 }
