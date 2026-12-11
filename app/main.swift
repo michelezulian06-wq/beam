@@ -937,9 +937,9 @@ enum Snapshot {
         }
         guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }) else { NSApp.terminate(nil); return }
         w.setContentSize(NSSize(width: 1320, height: 860))
-        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("profili", Nav.profiles), ("connettori", Nav.connectors)] {
+        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("progetti", Nav.projects), ("profili", Nav.profiles)] {
             Store.shared.nav = nav
-            try? await Task.sleep(nanoseconds: name == "connettori" ? 35_000_000_000 : 1_800_000_000)
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
             /* le finestre della propria app si leggono senza permessi */
             typealias Grab = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
             guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { continue }
@@ -1126,7 +1126,7 @@ struct EventRow: View {
 // MARK: - Finestra principale
 
 enum Nav: Hashable {
-    case overview, chat(UUID), profiles, activity, credentials, connectors
+    case overview, chat(UUID), projects, profiles, activity, credentials
 }
 
 struct RootView: View {
@@ -1155,46 +1155,17 @@ struct RootView: View {
                     .badge(store.approvals.count)
                     .tag(Nav.overview)
 
-                /* un gruppo per progetto, poi le chat senza progetto */
-                ForEach(projects.list) { pr in
-                    SwiftUI.Section(isExpanded: Binding(get: { !(pr.collapsed ?? false) }, set: { _ in projects.toggle(pr) })) {
-                        let mine = chats.list.filter { $0.projectId == pr.id }
-                        ForEach(mine) { c in chatRow(c) }
-                        if mine.isEmpty {
-                            Button { _ = chats.new(project: pr) } label: {
-                                Label("Nuova chat nel progetto", systemImage: "plus").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    } header: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent.opacity(0.8))
-                            Text(pr.name)
-                            Spacer()
-                            Button { _ = chats.new(project: pr) } label: { Image(systemName: "plus") }
-                                .buttonStyle(.borderless).help("Nuova chat in «\(pr.name)»")
-                        }
-                        .contextMenu {
-                            Button("Nuova chat") { _ = chats.new(project: pr) }
-                            Button("Modifica il progetto…") { editingIsNew = false; editing = pr }
-                            if let f = pr.folder { Button("Mostra la cartella nel Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: f)) } }
-                        }
-                    }
-                }
-                let loose = chats.list.filter { c in c.projectId.flatMap { projects.get($0) } == nil }
-                if !loose.isEmpty || projects.list.isEmpty {
-                    SwiftUI.Section {
-                        ForEach(loose) { c in chatRow(c) }
-                    } header: {
-                        Text(projects.list.isEmpty ? "Chat" : "Altre chat")
-                    }
-                }
+                /* le chat aperte, sotto la panoramica: di ogni progetto, nell'ordine di ⌘1…9 */
+                ForEach(chats.list) { c in chatRow(c).padding(.leading, 8) }
+
+                Label("Progetti", systemImage: "folder")
+                    .badge(projects.list.count)
+                    .tag(Nav.projects)
 
                 SwiftUI.Section("Beam") {
                     Label("Profili", systemImage: "person.2").tag(Nav.profiles)
                     Label("Cronologia", systemImage: "clock.arrow.circlepath").tag(Nav.activity)
                     Label("Credenziali", systemImage: "key").tag(Nav.credentials)
-                    Label("Connettori", systemImage: "point.3.connected.trianglepath.dotted").tag(Nav.connectors)
                 }
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
@@ -1332,7 +1303,7 @@ struct RootView: View {
         case .profiles: ProfilesView().navigationTitle("Profili")
         case .activity: ActivityView().navigationTitle("Cronologia")
         case .credentials: CredentialsView().navigationTitle("Credenziali")
-        case .connectors: ConnectorsView().navigationTitle("Connettori")
+        case .projects: ProjectsView()
         }
     }
 }
@@ -1762,7 +1733,10 @@ struct BeamApp: App {
         }
 
         Settings {
-            SettingsView()
+            TabView {
+                SettingsView().tabItem { Label("Generali", systemImage: "gearshape") }
+                ConnectorsView().tabItem { Label("Connettori", systemImage: "point.3.connected.trianglepath.dotted") }
+            }
                 .environmentObject(store)
                 .frame(width: 580, height: 660)
                 .tint(BeamTheme.accent)

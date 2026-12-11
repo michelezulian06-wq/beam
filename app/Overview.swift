@@ -460,7 +460,8 @@ struct SidebarChatRow: View {
                     } else if chat.running {
                         Text(chat.status.isEmpty ? "lavora" : chat.status).foregroundStyle(.secondary)
                     } else {
-                        Text([chat.target?.name, chat.isEmpty ? nil : agoText(chat.updated)].compactMap { $0 }.joined(separator: " · "))
+                        Text([chat.projectId.flatMap { Projects.shared.get($0)?.name } ?? chat.target?.name,
+                              chat.isEmpty ? nil : agoText(chat.updated)].compactMap { $0 }.joined(separator: " · "))
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -477,5 +478,123 @@ struct SidebarChatRow: View {
         }
         .padding(.vertical, 2)
         .onHover { hover = $0 }
+    }
+}
+
+/* Progetti: tutti, a schede. Ogni scheda porta le sue chat aperte */
+struct ProjectsView: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var projects = Projects.shared
+    @ObservedObject var chats = Chats.shared
+    @State private var editing: Project?
+    @State private var editingIsNew = false
+
+    func last(_ pr: Project) -> Date {
+        chats.list.filter { $0.projectId == pr.id && !$0.isEmpty }.map(\.updated).max() ?? .distantPast
+    }
+
+    var body: some View {
+        let sorted = projects.list.sorted { last($0) > last($1) }
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
+                ForEach(sorted) { pr in ProjectTile(project: pr) { editingIsNew = false; editing = pr } }
+                Button { editingIsNew = true; editing = Project(name: "") } label: {
+                    VStack(spacing: 8) {
+                        Image(systemName: "folder.badge.plus").font(.title2)
+                        Text("Nuovo progetto").font(.headline)
+                        Text("cartella, profilo Chrome, siti con l'accesso e note")
+                            .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                    .foregroundStyle(BeamTheme.accent)
+                    .frame(maxWidth: .infinity, minHeight: 150)
+                    .padding(14)
+                    .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(BeamTheme.accent.opacity(0.35), style: StrokeStyle(lineWidth: 1.2, dash: [5, 4])))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 36).padding(.vertical, 30)
+            .frame(maxWidth: 1180, alignment: .leading)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("Progetti")
+        .navigationSubtitle("")
+        .sheet(item: $editing) { pr in ProjectEditor(project: pr, isNew: editingIsNew).environmentObject(store) }
+    }
+}
+
+struct ProjectTile: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var chats = Chats.shared
+    let project: Project
+    var edit: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        let mine = chats.list.filter { $0.projectId == project.id }.sorted { $0.updated > $1.updated }
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent)
+                Text(project.name).font(.headline).lineLimit(1)
+                if mine.contains(where: \.running) { BeamDot(size: 7) }
+                Spacer(minLength: 4)
+                Button(action: edit) { Image(systemName: "slider.horizontal.3") }
+                    .buttonStyle(.borderless).foregroundStyle(.secondary).help("Modifica il progetto")
+            }
+            /* dove lavora: siti, cartella, profilo */
+            VStack(alignment: .leading, spacing: 4) {
+                if !project.sites.isEmpty {
+                    fact("globe", project.sites.prefix(2).joined(separator: ", ") + (project.sites.count > 2 ? " +\(project.sites.count - 2)" : ""))
+                }
+                if let f = project.folder { fact("folder", (f as NSString).lastPathComponent) }
+                if let p = project.profile, !p.isEmpty { fact("person.crop.circle", store.profile(p)?.name ?? p) }
+            }
+            Divider()
+            if mine.isEmpty {
+                Text("Nessuna chat aperta").font(.callout).foregroundStyle(.tertiary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(mine.prefix(4)) { c in
+                        Button { store.nav = .chat(c.id) } label: {
+                            HStack(spacing: 8) {
+                                ChatAvatar(chat: c, size: 18)
+                                Text(c.title).lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(c.isEmpty ? "nuova" : agoText(c.updated)).font(.caption).foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 3).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if mine.count > 4 {
+                        Text("e altre \(mine.count - 4)").font(.caption).foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            Spacer(minLength: 0)
+            Button { _ = Chats.shared.new(project: project) } label: {
+                Label("Nuova chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity)
+            }
+            .controlSize(.large)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(BeamTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(hover ? BeamTheme.accent.opacity(0.4) : BeamTheme.line))
+        .onHover { hover = $0 }
+        .contextMenu {
+            Button("Nuova chat") { _ = Chats.shared.new(project: project) }
+            Button("Modifica il progetto…", action: edit)
+            if let f = project.folder { Button("Mostra la cartella nel Finder") { NSWorkspace.shared.open(URL(fileURLWithPath: f)) } }
+        }
+    }
+
+    func fact(_ icon: String, _ text: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: icon).frame(width: 14).foregroundStyle(.tertiary)
+            Text(text).lineLimit(1).truncationMode(.middle)
+        }
+        .font(.callout).foregroundStyle(.secondary)
     }
 }
