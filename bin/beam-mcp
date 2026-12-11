@@ -28,7 +28,8 @@ the page once → act with beam_set / beam_do, which do many things in one call 
 matters. Targets: @12 (ref from the last snap), css=…, text=…, label=…, name=…, title=….
 Refs die on the next snap or navigation. Prefer text tools; beam_shot only when the user wants
 a visual check or a widget cannot be read from the DOM.
-Rules: never type credentials (if a login form shows, ask the user to log in); preview bulk writes
+Rules: never type credentials yourself: if a login form shows, run beam_command ["login", "--submit"], which fills
+it from the macOS Keychain without you seeing the password; if it says there are none, ask the user to log in; preview bulk writes
 with beam_set dry:true. A request from the user to change or save something is already their consent:
 do it, save, and say what you did. Ask first only for important things they did not ask for explicitly
 (deleting, publishing something new, sending to other people, paying, bulk changes) or when it is ambiguous.

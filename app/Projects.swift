@@ -89,8 +89,25 @@ struct ProjectEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var project: Project
     var isNew: Bool
-    @State private var sitesText = ""
+    @State private var newSite = ""
     @State private var confirmDelete = false
+    @State private var loginFor: String?
+    @State private var account = ""
+    @State private var password = ""
+    @State private var loginErr: String?
+
+    /* gli accessi nel Portachiavi che valgono per il sito (anche quelli del dominio sopra) */
+    private func logins(_ site: String) -> [Credential] {
+        store.credentials.filter { site == $0.host || site.hasSuffix("." + $0.host) }
+    }
+
+    private func addSites() {
+        for raw in newSite.split(whereSeparator: { ", \n+".contains($0) }) {
+            let h = Store.normalizeHost(String(raw))
+            if !h.isEmpty && !project.sites.contains(h) { project.sites.append(h) }
+        }
+        newSite = ""
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -100,6 +117,7 @@ struct ProjectEditor: View {
             }
             .padding([.horizontal, .top], 20).padding(.bottom, 8)
             Form {
+              SwiftUI.Section {
                 TextField("Nome", text: $project.name, prompt: Text("es. Polin"))
                 LabeledContent("Cartella del codice") {
                     HStack {
@@ -123,8 +141,50 @@ struct ProjectEditor: View {
                     Text("Quello predefinito").tag("")
                     ForEach(store.targets) { p in Text(p.name).tag(p.beamName) }
                 }
-                TextField("Siti", text: $sitesText, prompt: Text("es. polin.it, stage.polin.it, polinfse.local"), axis: .vertical)
-                    .lineLimit(1...3)
+            }
+            SwiftUI.Section {
+                ForEach(project.sites, id: \.self) { site in
+                    HStack(spacing: 8) {
+                        Image(systemName: "globe").foregroundStyle(.secondary)
+                        Text(site)
+                        Spacer()
+                        let l = logins(site)
+                        Button {
+                            account = l.first?.account ?? ""
+                            password = ""
+                            loginErr = nil
+                            loginFor = site
+                        } label: {
+                            Label(l.isEmpty ? "Aggiungi accesso" : l.map(\.account).joined(separator: ", "),
+                                  systemImage: l.isEmpty ? "key" : "key.fill")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(l.isEmpty ? Color.secondary : Color.accentColor)
+                        .help(l.isEmpty ? "Salva utente e password nel Portachiavi: Claude potrà entrare senza vederli"
+                                        : "Accesso nel Portachiavi (\(l[0].host)): clic per cambiarlo")
+                        .popover(isPresented: Binding(get: { loginFor == site }, set: { if !$0 { loginFor = nil } })) {
+                            loginForm(site)
+                        }
+                        Button { project.sites.removeAll { $0 == site } } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).foregroundStyle(.secondary)
+                            .help("Togli il sito dal progetto")
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("Siti", text: $newSite, prompt: Text(project.sites.isEmpty ? "es. polin.it" : "un altro sito, es. stage.polin.it"))
+                        .labelsHidden()
+                        .onSubmit(addSites)
+                    Button(action: addSites) { Image(systemName: "plus.circle.fill").font(.title3) }
+                        .buttonStyle(.borderless)
+                        .disabled(newSite.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .help("Aggiungi il sito (Invio)")
+                }
+            } header: { Text("Siti") } footer: {
+                Text("Utenti e password vanno nel Portachiavi del Mac, non nelle note: Claude entra con «beam login», che li scrive direttamente nella pagina di accesso del sito. Claude non li vede mai.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            SwiftUI.Section {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Note per Claude")
                     TextEditor(text: $project.notes)
@@ -133,9 +193,10 @@ struct ProjectEditor: View {
                         .scrollContentBackground(.hidden)
                         .padding(6)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.05)))
-                    Text("Regole e contesto che valgono per ogni chat del progetto: es. «il codice si prova prima in locale e poi si pusha», «sul sito vero chiedi prima del deploy».")
+                    Text("Regole e contesto che valgono per ogni chat del progetto: es. «il codice si prova prima in locale e poi si pusha», «sul sito vero chiedi prima del deploy». Niente password qui: vanno nei Siti, con la chiave.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+              }
             }
             .formStyle(.grouped)
             HStack {
@@ -146,8 +207,7 @@ struct ProjectEditor: View {
                 Button("Annulla") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button(isNew ? "Crea" : "Salva") {
                     project.name = project.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    project.sites = sitesText.split(whereSeparator: { ",\n ".contains($0) })
-                        .map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                    addSites()
                     Projects.shared.put(project)
                     if isNew { _ = Chats.shared.new(project: project) }
                     dismiss()
@@ -157,11 +217,43 @@ struct ProjectEditor: View {
             }
             .padding(16)
         }
-        .frame(width: 560, height: 600)
-        .onAppear { sitesText = project.sites.joined(separator: ", ") }
+        .frame(width: 580, height: 720)
         .confirmationDialog("Eliminare il progetto «\(project.name)»?", isPresented: $confirmDelete) {
             Button("Elimina", role: .destructive) { Projects.shared.remove(project); dismiss() }
         } message: { Text("Le sue chat restano, senza progetto. Cartella e file non si toccano.") }
+    }
+}
+
+extension ProjectEditor {
+    @ViewBuilder func loginForm(_ site: String) -> some View {
+        let l = logins(site)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Accesso a \(site)").font(.headline)
+            TextField("Utente o email", text: $account)
+            SecureField(l.isEmpty ? "Password" : "Nuova password", text: $password)
+                .onSubmit { saveLogin(site) }
+            Text("Va nel Portachiavi. Claude lo usa con «beam login» sulla pagina di accesso, senza mai vedere la password.")
+                .font(.caption).foregroundStyle(.secondary).frame(width: 280, alignment: .leading)
+            if let loginErr { Text(loginErr).font(.caption).foregroundStyle(.red) }
+            HStack {
+                if let c = l.first {
+                    Button("Elimina", role: .destructive) { store.deleteCredential(c); loginFor = nil }
+                }
+                Spacer()
+                Button("Annulla") { loginFor = nil }
+                Button("Salva") { saveLogin(site) }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(account.isEmpty || password.isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 320)
+    }
+
+    func saveLogin(_ site: String) {
+        guard !account.isEmpty, !password.isEmpty else { return }
+        loginErr = store.addCredential(host: site, account: account, password: password)
+        if loginErr == nil { password = ""; loginFor = nil }
     }
 }
 

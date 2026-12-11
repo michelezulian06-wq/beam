@@ -904,6 +904,8 @@ enum Snapshot {
         var pr = Project(name: "Polin")
         pr.folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Local Sites").path
         pr.notes = "Il codice si prova prima in locale"
+        pr.sites = ["polin.it", "stage.polin.it", "polinfse.local"]
+        Store.shared.credentials.append(Credential(host: "stage.polin.it", account: "dev"))   // solo in memoria
         Projects.shared.list.insert(pr, at: 0)
         demo.projectId = pr.id
         demo.contextUsed = 64_000
@@ -933,6 +935,17 @@ enum Snapshot {
             guard let img = grab(.null, 1 << 3, UInt32(w.windowNumber), 1 << 0 | 1 << 3)?.takeRetainedValue() else { continue }
             let rep = NSBitmapImageRep(cgImage: img)
             try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+        }
+        /* la scheda del progetto, in una finestra sua */
+        let ed = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 580, height: 720), styleMask: [.titled], backing: .buffered, defer: false)
+        ed.contentView = NSHostingView(rootView: ProjectEditor(project: pr, isNew: false).environmentObject(Store.shared))
+        ed.orderFront(nil)
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        typealias Grab2 = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        if let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+           let img = unsafeBitCast(sym, to: Grab2.self)(.null, 1 << 3, UInt32(ed.windowNumber), 1 << 0 | 1 << 3)?.takeRetainedValue() {
+            try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: dir).appendingPathComponent("progetto.png"))
         }
         NSApp.terminate(nil)
     }

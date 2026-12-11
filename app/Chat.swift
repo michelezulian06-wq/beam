@@ -252,6 +252,15 @@ final class ChatSession: ObservableObject, Identifiable {
         return e
     }
 
+    /* i siti con un accesso nel Portachiavi: Claude entra da solo, senza vedere la password */
+    private func loginNote(_ sites: [String]) -> String {
+        let creds = store.credentials
+        let with = sites.filter { site in creds.contains { site == $0.host || site.hasSuffix("." + $0.host) } }
+        guard !with.isEmpty else { return "" }
+        return " Per " + with.joined(separator: ", ") + " c'è un accesso salvato nel Portachiavi: se trovi la pagina di login, " +
+            "entra con beam_command [\"login\", \"--submit\"] (scrive utente e password nella pagina; tu non li vedi) invece di chiedere alla persona."
+    }
+
     private func systemNote() -> String {
         let name = target?.name ?? profile
         let pointed = "Se la persona dice «questo» o «qui», parla della scheda che ha davanti nel suo Chrome, o degli elementi " +
@@ -274,6 +283,7 @@ final class ChatSession: ObservableObject, Identifiable {
             projectNote = "Questa chat è nel progetto «\(pr.name)»" +
                 (pr.folder.map { " (cartella \($0))" } ?? "") +
                 (pr.sites.isEmpty ? "" : "; i suoi siti: " + pr.sites.joined(separator: ", ")) + "." +
+                loginNote(pr.sites) +
                 (pr.notes.isEmpty ? "" : " Note del progetto, da rispettare: " + pr.notes.replacingOccurrences(of: "\n", with: " "))
         }
         let profilesNote = (myNote.isEmpty ? "" : "Il profilo «\(name)» serve a: \(myNote). ") +
