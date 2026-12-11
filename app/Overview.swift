@@ -515,6 +515,7 @@ struct ProjectsView: View {
     @EnvironmentObject var store: Store
     @ObservedObject var projects = Projects.shared
     @ObservedObject var chats = Chats.shared
+    @ObservedObject var diary = Diary.shared
     @State private var editing: Project?
     @State private var editingIsNew = false
 
@@ -527,6 +528,24 @@ struct ProjectsView: View {
         ScrollView {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 280), spacing: 16, alignment: .top)], alignment: .leading, spacing: 16) {
                 ForEach(sorted) { pr in ProjectTile(project: pr) { editingIsNew = false; editing = pr } }
+                let loose = Diary.shared.of(nil)
+                if !loose.isEmpty {
+                    Button { store.nav = .project(nil) } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "tray.fill").foregroundStyle(.secondary)
+                                Text("Senza progetto").font(.headline)
+                            }
+                            Text("\(loose.count) chat chiuse, con il riassunto").foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
+                        .padding(16)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(BeamTheme.panel))
+                        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(BeamTheme.line))
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
                 Button { editingIsNew = true; editing = Project(name: "") } label: {
                     VStack(spacing: 8) {
                         Image(systemName: "folder.badge.plus").font(.title2)
@@ -556,6 +575,7 @@ struct ProjectsView: View {
 struct ProjectTile: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chats = Chats.shared
+    @ObservedObject var diary = Diary.shared
     let project: Project
     var edit: () -> Void
     @State private var hover = false
@@ -564,8 +584,13 @@ struct ProjectTile: View {
         let mine = chats.list.filter { $0.projectId == project.id }.sorted { $0.updated > $1.updated }
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Image(systemName: "folder.fill").foregroundStyle(project.color)
-                Text(project.name).font(.headline).lineLimit(1)
+                Button { store.nav = .project(project.id) } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "folder.fill").foregroundStyle(project.color)
+                        Text(project.name).font(.headline).lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain).help("Apri il progetto: chat e diario")
                 if mine.contains(where: \.running) { BeamDot(size: 7) }
                 Spacer(minLength: 4)
                 Button(action: edit) { Image(systemName: "slider.horizontal.3") }
@@ -602,8 +627,14 @@ struct ProjectTile: View {
                 }
             }
             Spacer(minLength: 0)
-            Button { _ = Chats.shared.new(project: project) } label: {
-                Label("Nuova chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity)
+            HStack(spacing: 8) {
+                Button { store.nav = .project(project.id) } label: {
+                    Label("Diario · \(Diary.shared.of(project.id).count)", systemImage: "book.closed").frame(maxWidth: .infinity)
+                }
+                .help("Le chat chiuse del progetto, con il riassunto di cosa è stato fatto")
+                Button { _ = Chats.shared.new(project: project) } label: {
+                    Label("Nuova chat", systemImage: "square.and.pencil").frame(maxWidth: .infinity)
+                }
             }
             .controlSize(.large)
         }

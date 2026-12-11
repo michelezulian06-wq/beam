@@ -161,6 +161,8 @@ final class ChatSession: ObservableObject, Identifiable {
                 " come riferimento: " + pics.joined(separator: ", ") + ". Guardale con Read prima di rispondere.]"
         }
         if !other.isEmpty { prompt += "\n\n" + other.map { Attach.quoted($0) }.joined(separator: " ") }
+        /* la prima volta: cosa è già stato fatto nel progetto */
+        if items.filter({ $0.kind == .user }).count == 1, let note = Diary.shared.note(for: project) { prompt += "\n\n" + note }
         /* quello che la persona ha indicato con ⌥clic adesso */
         let picks = store.picks
         if !picks.isEmpty {
@@ -772,10 +774,13 @@ final class Chats: ObservableObject {
     func close(_ c: ChatSession) {
         c.stop()
         c.closeProcess()
-        /* le foto allegate erano solo per questa chat */
-        for p in c.items.flatMap({ $0.images ?? [] }) + c.attachments where p.hasPrefix(Attach.dir.path) {
+        /* il lavoro fatto va nel diario del progetto; il resto si butta */
+        let keep = Diary.worthKeeping(c)
+        let photos = keep ? c.attachments : c.items.flatMap({ $0.images ?? [] }) + c.attachments
+        for p in photos where p.hasPrefix(Attach.dir.path) {
             try? FileManager.default.removeItem(atPath: p)
         }
+        if keep { Diary.shared.archive(c) }
         if c.window != nil { Task { await Store.shared.run("chat-end", ["op": "end", "session": c.beamSession, "quiet": true]) } }
         let wasOpen = Store.shared.nav == .chat(c.id)
         let i = list.firstIndex { $0.id == c.id } ?? 0

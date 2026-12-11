@@ -382,6 +382,7 @@ final class Store: ObservableObject {
         loadCredentials()
         Projects.shared.load()
         Chats.shared.load()
+        Diary.shared.load()
         Chats.shared.startReaper()
         if let first = Chats.shared.list.first { nav = .chat(first.id) } else { Chats.shared.new() }
         Task { await ensureHub() }
@@ -931,6 +932,12 @@ enum Snapshot {
         demo.contextUsed = 64_000
         demo.contextWindow = 200_000
         Chats.shared.list.insert(demo, at: 0)
+        /* una voce di diario, solo in memoria */
+        Diary.shared.entries.insert(DiaryEntry(id: UUID(), title: "Font 5 stelle nella pagina prodotti", projectId: pr.id,
+            closed: Date().addingTimeInterval(-86_400 * 2),
+            summary: "**Fatto**\n- Aggiunto il 5 nella tabella della pagina prodotti\n- Titoli in Montserrat\n\n**Dove**\n- stage.polin.it, pagina Prodotti (ID 12)\n- `wp-content/themes/polin/style.css`\n\n**Da fare**\n- Controllare i titoli su mobile"), at: 0)
+        Diary.shared.entries.insert(DiaryEntry(id: UUID(), title: "Banner diversi per categoria", projectId: pr.id, closed: Date()), at: 0)
+        Diary.shared.working.insert(Diary.shared.entries[0].id)
         let t0 = Date()
         let term = await Task.detached { TerminalBridge.recent() }.value
         print("terminale: \(term.count) conversazioni in \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
@@ -945,7 +952,7 @@ enum Snapshot {
         }
         guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }) else { NSApp.terminate(nil); return }
         w.setContentSize(NSSize(width: 1320, height: 860))
-        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("progetti", Nav.projects), ("profili", Nav.profiles)] {
+        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("progetti", Nav.projects), ("diario", Nav.project(pr.id)), ("profili", Nav.profiles)] {
             Store.shared.nav = nav
             try? await Task.sleep(nanoseconds: 1_800_000_000)
             /* le finestre della propria app si leggono senza permessi */
@@ -1134,7 +1141,7 @@ struct EventRow: View {
 // MARK: - Finestra principale
 
 enum Nav: Hashable {
-    case overview, chat(UUID), projects, profiles, activity, credentials
+    case overview, chat(UUID), projects, project(UUID?), profiles, activity, credentials
 }
 
 struct RootView: View {
@@ -1312,6 +1319,7 @@ struct RootView: View {
         case .activity: ActivityView().navigationTitle("Cronologia")
         case .credentials: CredentialsView().navigationTitle("Credenziali")
         case .projects: ProjectsView()
+        case .project(let id): ProjectDetailView(projectId: id).id(id)
         }
     }
 }
