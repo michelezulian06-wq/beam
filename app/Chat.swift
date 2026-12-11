@@ -1078,8 +1078,12 @@ struct ChatView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
                         if chat.isEmpty { EmptyChat(chat: chat, focus: { focused = true }) }
-                        ForEach(blocks) { b in
-                            BlockView(block: b, chat: chat, live: chat.running && b.id == blocks.last?.id)
+                        let all = blocks
+                        let retryId = chat.running ? nil : chat.items.last(where: { $0.kind == .error })?.id
+                        ForEach(all) { b in
+                            /* solo il blocco che cambia si ridisegna, non tutta la conversazione a ogni parola */
+                            BlockView(block: b, chat: chat, live: chat.running && b.id == all.last?.id,
+                                      canRetry: b.items.first?.id == retryId).equatable()
                         }
                         ForEach(store.approvals.filter { $0.session == chat.beamSession }) { ApprovalCard(a: $0) }
                         if chat.running && !(blocks.last?.isTools ?? false) {
@@ -1150,10 +1154,14 @@ struct ChatView: View {
     }
 }
 
-struct BlockView: View {
+struct BlockView: View, Equatable {
     let block: ChatView.Block
-    @ObservedObject var chat: ChatSession
+    let chat: ChatSession
     let live: Bool
+    var canRetry = false
+    static func == (a: BlockView, b: BlockView) -> Bool {
+        a.live == b.live && a.canRetry == b.canRetry && a.block.items == b.block.items
+    }
     var body: some View {
         if block.isTools {
             ToolGroup(items: block.items, live: live)
@@ -1182,7 +1190,7 @@ struct BlockView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Label(it.text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(BeamTheme.stop)
                     if let d = it.detail, !d.isEmpty { Text(d).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled) }
-                    if !chat.running && it.id == chat.items.last(where: { $0.kind == .error })?.id {
+                    if canRetry {
                         Button { chat.retry() } label: { Label("Riprova", systemImage: "arrow.clockwise") }
                             .controlSize(.small).padding(.top, 2)
                     }

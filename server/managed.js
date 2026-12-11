@@ -634,8 +634,10 @@ class Managed {
 
   async shot(b, s, cmd) {
     const format = cmd.png ? 'png' : 'jpeg';
-    const params = { format };
-    if (format === 'jpeg') params.quality = cmd.quality || 55;
+    /* at 1 css px a pixel: Claude shrinks anything past 1568 px anyway, so the Retina
+       double size cost 4× the bytes for nothing; a cleaner jpeg keeps small text readable */
+    const params = { format, captureBeyondViewport: false };
+    if (format === 'jpeg') params.quality = cmd.quality || 72;
     let extra = {};
     if (cmd.target) {
       const r = await this.run(b, s, { op: 'rect', target: cmd.target });
@@ -645,6 +647,12 @@ class Managed {
       const m = await this.run(b, s, { op: 'marks', sel: cmd.sel, max: cmd.max });
       await this.evaluate(b, s, drawMarks(m.boxes));
       extra = { marked: m.boxes.length, title: m.title, url: m.url, elements: m.elements, outline: m.outline };
+    }
+    if (!params.clip && !cmd.hires) {
+      const m = await b.call('Page.getLayoutMetrics', {}, s.sid);
+      const vp = m.cssVisualViewport || m.visualViewport || {};
+      const w = vp.clientWidth || 1200, h = vp.clientHeight || 800;
+      params.clip = { x: vp.pageX || 0, y: vp.pageY || 0, width: w, height: h, scale: Math.min(1, 1568 / Math.max(w, h)) };
     }
     let data;
     try { ({ data } = await b.call('Page.captureScreenshot', params, s.sid)); }
