@@ -1,8 +1,9 @@
 // Beam — la Panoramica e le righe delle chat nella barra laterale.
 //
-// La Panoramica risponde a tre domande, in quest'ordine: Claude sta facendo
-// qualcosa o aspetta me? Cosa c'è aperto (chat, finestre di Chrome)? Con
-// quali regole (conferme, ⌥clic, modo di lavorare, profili)?
+// La Panoramica serve a partire: com'è collegato Chrome, una nuova chat
+// scritta subito, i progetti su cui torni, le finestre che Claude ha aperto.
+// Profili, cronologia e credenziali stanno nella barra laterale; le regole
+// nelle Impostazioni. Qui niente che non serva.
 
 import SwiftUI
 import AppKit
@@ -11,52 +12,32 @@ import AppKit
 
 struct OverviewView: View {
     @EnvironmentObject var store: Store
-    @ObservedObject var chats = Chats.shared
+    @State private var editing: Project?
+    @State private var editingIsNew = false
 
     var body: some View {
-        GeometryReader { g in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
-                    HubWarning()
-                    StatusHero()
-                    if g.size.width > 940 {
-                        HStack(alignment: .top, spacing: 22) {
-                            mainColumn.frame(maxWidth: .infinity)
-                            sideColumn.frame(width: 310)
-                        }
-                    } else {
-                        VStack(alignment: .leading, spacing: 22) { mainColumn; sideColumn }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 30) {
+                HubWarning()
+                StatusStrip()
+                NewChatCard()
+                if !store.approvals.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        PanelHeader("Tocca a te", count: store.approvals.count)
+                        ForEach(store.approvals) { ApprovalCard(a: $0) }
                     }
                 }
-                .padding(.horizontal, 32).padding(.vertical, 28)
-                .frame(maxWidth: 1240, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                if !store.picks.isEmpty { PicksPanel() }
+                ProjectsPanel { pr, isNew in editingIsNew = isNew; editing = pr }
+                WindowsPanel()
             }
+            .padding(.horizontal, 36).padding(.vertical, 30)
+            .frame(maxWidth: 1080, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
         .navigationTitle("Panoramica")
         .navigationSubtitle("")
-    }
-
-    var mainColumn: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            if !store.approvals.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    PanelHeader("Tocca a te", count: store.approvals.count)
-                    ForEach(store.approvals) { ApprovalCard(a: $0) }
-                }
-            }
-            ChatsPanel()
-            WindowsPanel()
-        }
-    }
-
-    var sideColumn: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            ChromePanel()
-            RulesPanel()
-            if !store.picks.isEmpty { PicksPanel() }
-            ActivityPanel()
-        }
+        .sheet(item: $editing) { pr in ProjectEditor(project: pr, isNew: editingIsNew).environmentObject(store) }
     }
 }
 
@@ -85,130 +66,213 @@ struct HubWarning: View {
     }
 }
 
-/* lo stato in una frase, con i fatti che contano sotto */
-struct StatusHero: View {
+/* una riga: cosa fa Claude, com'è collegato Chrome, quanto c'è aperto */
+struct StatusStrip: View {
     @EnvironmentObject var store: Store
     @ObservedObject var chats = Chats.shared
 
     var body: some View {
         let s = summary
-        HStack(alignment: .center, spacing: 18) {
-            BeamDot(size: 14, color: s.color, live: s.live)
-                .frame(width: 28, height: 28)
-            VStack(alignment: .leading, spacing: 7) {
-                Group {
-                    if s.live && s.color == BeamTheme.accent {
-                        Text(s.title).beamSweep()
-                    } else {
-                        Text(s.title)
-                    }
-                }
-                .font(.system(size: 28, weight: .semibold))
-                facts
+        HStack(spacing: 18) {
+            HStack(spacing: 10) {
+                BeamDot(size: 10, color: s.color, live: s.live).frame(width: 16, height: 16)
+                Text(s.title).font(.title3.weight(.semibold))
             }
-            Spacer(minLength: 16)
+            chrome
+            let n = connections
+            fact(n == 1 ? "1 connessione" : "\(n) connessioni", "point.3.connected.trianglepath.dotted",
+                 help: "Profili Chrome che Beam usa adesso: il tuo Chrome e i profili gestiti accesi")
+            fact(store.sessions.count == 1 ? "1 finestra" : "\(store.sessions.count) finestre", "macwindow",
+                 help: "Finestre e schede in cui lavora Claude")
+            Spacer(minLength: 8)
             if store.paused {
                 Button { store.setPause(false) } label: { Label("Riprendi", systemImage: "play.fill") }
-                    .buttonStyle(.borderedProminent).tint(BeamTheme.fine).controlSize(.large)
-            } else {
-                Button { Chats.shared.new() } label: { Label("Nuova chat", systemImage: "square.and.pencil") }
-                    .buttonStyle(.borderedProminent).tint(BeamTheme.deep).controlSize(.large)
-                    .keyboardShortcut("n")
+                    .buttonStyle(.borderedProminent).tint(BeamTheme.fine)
             }
         }
+        .font(.callout)
+        .lineLimit(1)
     }
 
     var summary: (title: String, color: Color, live: Bool) {
         if store.hubDown { return ("Beam è spento", BeamTheme.stop, false) }
-        if store.paused { return ("Beam è in pausa", BeamTheme.stop, false) }
-        if !store.approvals.isEmpty { return (store.approvals.count == 1 ? "Claude aspetta te" : "Claude aspetta te, \(store.approvals.count) volte", BeamTheme.wait, true) }
+        if store.paused { return ("In pausa", BeamTheme.stop, false) }
+        if !store.approvals.isEmpty { return ("Claude aspetta te", BeamTheme.wait, true) }
         let n = chats.running.count
         if n > 1 { return ("Claude lavora in \(n) chat", BeamTheme.accent, true) }
-        if n == 1 || store.running != nil { return ("Claude sta lavorando", BeamTheme.accent, true) }
-        return ("Tutto tranquillo", BeamTheme.fine, false)
+        if n == 1 || store.running != nil { return ("Claude lavora", BeamTheme.accent, true) }
+        return ("Pronto", BeamTheme.fine, false)
     }
 
-    var facts: some View {
+    /* il tuo Chrome più i profili gestiti accesi */
+    var connections: Int {
+        let direct = store.direct?.connected == true ? max(1, store.direct?.profiles.count ?? 1) : 0
+        let managed = store.targets.filter { $0.isManaged && ($0.state == "headless" || $0.state == "visible") }.count
+        return direct + managed
+    }
+
+    @ViewBuilder var chrome: some View {
         let d = store.direct
-        let chrome: (String, String, Color) = {
-            guard let d, d.enabled != false else { return ("Chrome diretto spento", "bolt.slash", .secondary) }
-            if d.connected { return ("Chrome collegato", "bolt.horizontal.fill", BeamTheme.fine) }
-            if d.waiting { return ("Chrome chiede «Consenti»", "hand.tap.fill", BeamTheme.wait) }
-            return d.available ? ("Chrome pronto", "bolt.horizontal", .secondary) : ("Chrome da attivare", "exclamationmark.triangle", BeamTheme.wait)
-        }()
-        return HStack(spacing: 16) {
-            fact(chrome.0, chrome.1, chrome.2)
-            fact(store.sessions.count == 1 ? "1 finestra aperta" : "\(store.sessions.count) finestre aperte", "macwindow", .secondary)
-            fact(store.guardOn ? "Conferme accese" : "Conferme spente", store.guardOn ? "hand.raised.fill" : "hand.raised.slash", store.guardOn ? BeamTheme.wait : .secondary)
-            fact("Stop \(HotKey.label)", "stop.circle", .secondary)
+        if let d, d.enabled != false, d.connected {
+            fact("Chrome collegato", "bolt.horizontal.fill", color: BeamTheme.fine)
+        } else if let d, d.enabled != false, d.waiting {
+            fact("In Chrome clicca «Consenti»", "hand.tap.fill", color: BeamTheme.wait)
+        } else if let d, d.enabled != false, d.available {
+            HStack(spacing: 6) {
+                fact("Chrome non collegato", "bolt.horizontal", color: BeamTheme.wait)
+                Button("Collega") { store.directConnect() }.controlSize(.small)
+                    .disabled(store.busy.contains("direct"))
+            }
+        } else {
+            fact("Chrome da attivare", "exclamationmark.triangle", color: BeamTheme.wait,
+                 help: "Apri chrome://inspect/#remote-debugging in Chrome e attiva il debug remoto")
         }
-        .font(.callout)
     }
 
-    func fact(_ text: String, _ icon: String, _ color: Color) -> some View {
+    func fact(_ text: String, _ icon: String, color: Color = .secondary, help: String = "") -> some View {
         HStack(spacing: 5) {
             Image(systemName: icon).foregroundStyle(color)
             Text(text).foregroundStyle(.secondary)
         }
-        .lineLimit(1)
+        .help(help)
     }
 }
 
-// MARK: chat
-
-struct ChatsPanel: View {
+/* la chat nuova si scrive qui: Invio e parte, nel progetto scelto */
+struct NewChatCard: View {
     @EnvironmentObject var store: Store
-    @ObservedObject var chats = Chats.shared
+    @ObservedObject var projects = Projects.shared
+    @State private var text = ""
+    @State private var projectId: UUID?
+    @FocusState private var focused: Bool
+
+    var project: Project? { projects.list.first { $0.id == projectId } }
+
     var body: some View {
-        let shown = chats.list.filter { !$0.isEmpty || $0.running }
+        VStack(alignment: .leading, spacing: 12) {
+            TextField("", text: $text, prompt: Text("Cosa facciamo?"), axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.title3)
+                .lineLimit(1...6)
+                .focused($focused)
+                .onSubmit(start)
+            HStack(spacing: 10) {
+                Menu {
+                    Button("Nessun progetto") { projectId = nil }
+                    if !projects.list.isEmpty { Divider() }
+                    ForEach(projects.list) { pr in Button(pr.name) { projectId = pr.id } }
+                } label: {
+                    Label(project?.name ?? "Nessun progetto", systemImage: project == nil ? "tray" : "folder")
+                }
+                .menuStyle(.borderlessButton).fixedSize()
+                .help("Il progetto dà a Claude cartella, profilo, siti e note")
+                if let f = project?.folder {
+                    Text((f as NSString).abbreviatingWithTildeInPath).font(.caption).foregroundStyle(.tertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer()
+                Text("Invio per mandare").font(.caption).foregroundStyle(.tertiary)
+                Button(action: start) { Image(systemName: "arrow.up").font(.body.weight(.semibold)) }
+                    .buttonStyle(.borderedProminent).tint(BeamTheme.deep).clipShape(Circle())
+                    .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.paused)
+                    .help(store.paused ? "Beam è in pausa" : "Nuova chat con questo messaggio")
+            }
+        }
+        .padding(18)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(BeamTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(focused ? BeamTheme.accent.opacity(0.5) : BeamTheme.line))
+        .contentShape(Rectangle())
+        .onTapGesture { focused = true }
+        .onAppear { focused = true }
+    }
+
+    func start() {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !store.paused else { return }
+        let c = Chats.shared.new(project: project)
+        text = ""
+        c.send(t)
+    }
+}
+
+/* i progetti, dal più usato di recente: clic = torna all'ultima chat */
+struct ProjectsPanel: View {
+    @ObservedObject var projects = Projects.shared
+    @ObservedObject var chats = Chats.shared
+    var edit: (Project, Bool) -> Void
+
+    func last(_ pr: Project) -> ChatSession? {
+        chats.list.filter { $0.projectId == pr.id && !$0.isEmpty }.max { $0.updated < $1.updated }
+    }
+
+    var body: some View {
+        let sorted = projects.list.sorted { (last($0)?.updated ?? .distantPast) > (last($1)?.updated ?? .distantPast) }
         VStack(alignment: .leading, spacing: 10) {
-            PanelHeader(title: "Chat", count: shown.count) {
-                Button { chats.new() } label: { Label("Nuova", systemImage: "plus") }
+            PanelHeader(title: "Progetti", count: projects.list.count) {
+                Button { edit(Project(name: ""), true) } label: { Label("Nuovo", systemImage: "plus") }
                     .buttonStyle(.borderless)
             }
-            VStack(spacing: 2) {
-                if shown.isEmpty {
-                    Text("Nessuna chat ancora. Scrivi a Claude cosa fare nel browser: ogni chat ha la sua finestra di Chrome e la trovi nella barra a sinistra.")
-                        .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        .padding(6)
+            if sorted.isEmpty {
+                Text("Un progetto per cliente: cartella del codice, profilo Chrome, siti con l'accesso e le regole. Ogni chat del progetto li conosce già.")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    .beamPanel()
+            } else {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 230), spacing: 14)], spacing: 14) {
+                    ForEach(sorted.prefix(9)) { pr in ProjectCard(project: pr, last: last(pr), edit: { edit(pr, false) }) }
                 }
-                ForEach(shown.sorted { ($0.running ? 1 : 0, $0.updated) > ($1.running ? 1 : 0, $1.updated) }.prefix(8)) { ChatSummaryRow(chat: $0) }
             }
-            .beamPanel(padding: 6)
         }
     }
 }
 
-struct ChatSummaryRow: View {
+struct ProjectCard: View {
     @EnvironmentObject var store: Store
-    @ObservedObject var chat: ChatSession
+    @ObservedObject var chats = Chats.shared
+    let project: Project
+    let last: ChatSession?
+    var edit: () -> Void
     @State private var hover = false
+
     var body: some View {
-        HStack(spacing: 12) {
-            ChatAvatar(chat: chat, size: 30)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(chat.title).fontWeight(.medium).lineLimit(1)
-                if chat.waitingApproval {
-                    Text("Aspetta la tua conferma").font(.callout).foregroundStyle(BeamTheme.wait)
-                } else if chat.running {
-                    WorkingLine(text: chat.status.isEmpty ? "Pensa" : chat.status, compact: true).font(.callout)
-                } else {
-                    Text(firstLine(chat.lastAnswer) ?? "—").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+        let n = chats.list.filter { $0.projectId == project.id && !$0.isEmpty }.count
+        let running = chats.list.contains { $0.projectId == project.id && $0.running }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill").foregroundStyle(BeamTheme.accent)
+                Text(project.name).font(.headline).lineLimit(1)
+                if running { BeamDot(size: 7) }
+                Spacer(minLength: 4)
+                if hover {
+                    Button { _ = Chats.shared.new(project: project) } label: { Image(systemName: "square.and.pencil") }
+                        .buttonStyle(.borderless).help("Nuova chat nel progetto")
                 }
             }
-            Spacer(minLength: 10)
-            if chat.unread { Circle().fill(BeamTheme.accent).frame(width: 7, height: 7) }
-            Text(agoText(chat.updated)).font(.caption).foregroundStyle(.tertiary).monospacedDigit()
+            Text(last?.title ?? "Nessuna chat ancora")
+                .foregroundStyle(last == nil ? .tertiary : .secondary).lineLimit(1)
+            HStack(spacing: 6) {
+                if let site = project.sites.first {
+                    Text(site + (project.sites.count > 1 ? " +\(project.sites.count - 1)" : ""))
+                } else if let f = project.folder {
+                    Text((f as NSString).lastPathComponent)
+                }
+                Spacer(minLength: 4)
+                if let last { Text(n == 1 ? agoText(last.updated) : "\(n) chat · " + agoText(last.updated)) }
+            }
+            .font(.caption).foregroundStyle(.tertiary).lineLimit(1)
         }
-        .padding(.horizontal, 10).padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(hover ? Color.primary.opacity(0.05) : .clear))
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(BeamTheme.panel))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(hover ? BeamTheme.accent.opacity(0.4) : BeamTheme.line))
         .contentShape(Rectangle())
         .onHover { hover = $0 }
-        .onTapGesture { store.nav = .chat(chat.id) }
-        .help("Apri la chat")
-    }
-    func firstLine(_ s: String?) -> String? {
-        s?.split(separator: "\n").first.map { String($0).replacingOccurrences(of: "**", with: "") }
+        .onTapGesture {
+            if let last { store.nav = .chat(last.id) } else { _ = Chats.shared.new(project: project) }
+        }
+        .contextMenu {
+            Button("Nuova chat") { _ = Chats.shared.new(project: project) }
+            Button("Modifica il progetto…", action: edit)
+        }
+        .help(last != nil ? "Torna all'ultima chat del progetto" : "Nuova chat nel progetto")
     }
 }
 
@@ -250,7 +314,7 @@ struct WindowsPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             PanelHeader("Finestre aperte", count: store.sessions.count)
             if store.sessions.isEmpty {
-                Text("Nessuna finestra aperta da Claude. Quando una chat lavora nel browser, la sua finestra compare qui con l'ultima immagine della pagina.")
+                Text("Nessuna. Quando Claude lavora nel browser, qui vedi la sua pagina.")
                     .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     .beamPanel()
             } else {
@@ -354,96 +418,6 @@ struct ThumbFill: View {
     }
 }
 
-// MARK: colonna laterale
-
-struct ChromePanel: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            PanelHeader(title: "Profili") {
-                Button("Gestisci") { store.nav = .profiles }.buttonStyle(.borderless)
-            }
-            VStack(alignment: .leading, spacing: 12) {
-                DirectStatusRow()
-                if !store.targets.isEmpty { Divider() }
-                ForEach(store.targets.prefix(8)) { p in
-                    HStack(spacing: 10) {
-                        Avatar(p: p, size: 24)
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 5) {
-                                Text(p.name).lineLimit(1)
-                                if p.beamName == store.defaultTarget?.beamName {
-                                    Image(systemName: "star.fill").font(.caption2).foregroundStyle(.yellow).help("Predefinito")
-                                }
-                            }
-                            Text(line(p)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-                        switch store.access[p.policyKey ?? ""] {
-                        case "block": Pill(text: "bloccato", color: BeamTheme.stop)
-                        case "ask": Pill(text: "chiede", color: BeamTheme.wait)
-                        default: EmptyView()
-                        }
-                    }
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) { Chats.shared.new(profile: p.beamName) }
-                    .help("Doppio clic: nuova chat in questo profilo")
-                }
-            }
-            .beamPanel()
-        }
-    }
-    func line(_ p: BeamProfile) -> String {
-        if p.isManaged { return "gestito · " + stateText(p.state) }
-        let n = store.sessions.filter { $0.profile == p.beamName || $0.profile == p.name }.count
-        let base = p.open == true ? "aperto" : "chiuso"
-        return n > 0 ? base + " · \(n) finestr\(n == 1 ? "a" : "e")" : (p.user?.isEmpty == false ? p.user! : base)
-    }
-}
-
-struct RulesPanel: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            PanelHeader("Regole")
-            VStack(alignment: .leading, spacing: 14) {
-                rule("Chiedi prima di salvare", "Salva, Pubblica, Elimina aspettano il tuo sì", $store.guardOn)
-                rule("⌥clic per indicare", "In Chrome, per dire «questo» a Claude", $store.pickerOn)
-                rule("Immagini delle pagine", "Dopo ogni azione, per Finestre e Cronologia", $store.thumbsOn)
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Modifiche ai siti")
-                    Picker("", selection: Binding(get: { store.workMode }, set: { store.workMode = $0; store.saveConfig() })) {
-                        Text("Auto").tag("auto")
-                        Text("Visivo").tag("visual")
-                        Text("Dietro le quinte").tag("background")
-                    }
-                    .pickerStyle(.segmented).labelsHidden()
-                    Text(modeHint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .beamPanel()
-        }
-    }
-    var modeHint: String {
-        switch store.workMode {
-        case "visual": return "Claude lavora nella pagina o nell'editor: vedi ogni passo."
-        case "background": return "Claude usa l'API del sito con il tuo login, senza aprire l'editor, poi ricarica la scheda."
-        default: return "Su WordPress l'API, più veloce; altrove nella pagina."
-        }
-    }
-    func rule(_ title: String, _ hint: String, _ on: Binding<Bool>) -> some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                Text(hint).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer(minLength: 0)
-            Toggle(title, isOn: Binding(get: { on.wrappedValue }, set: { on.wrappedValue = $0; store.saveConfig() }))
-                .labelsHidden().toggleStyle(.switch).controlSize(.small)
-        }
-    }
-}
-
 struct PicksPanel: View {
     @EnvironmentObject var store: Store
     var body: some View {
@@ -464,50 +438,6 @@ struct PicksPanel: View {
                 }
             }
             .beamPanel()
-        }
-    }
-}
-
-struct ActivityPanel: View {
-    @EnvironmentObject var store: Store
-    var body: some View {
-        let today = (store.state?.events ?? []).filter { Calendar.current.isDateInToday($0.date) }
-        let errors = today.filter { $0.status == "error" }
-        let downloads = (store.state?.events ?? []).filter { $0.op == "download" && $0.file != nil }.suffix(4).reversed()
-        VStack(alignment: .leading, spacing: 10) {
-            PanelHeader(title: "Oggi") {
-                Button("Cronologia") { store.nav = .activity }.buttonStyle(.borderless)
-            }
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 18) {
-                    count(today.count, today.count == 1 ? "azione" : "azioni", .primary)
-                    count(errors.count, errors.count == 1 ? "errore" : "errori", errors.isEmpty ? .secondary : BeamTheme.stop)
-                    count(downloads.count, downloads.count == 1 ? "download" : "download", .secondary)
-                }
-                if let e = errors.last, let msg = e.error {
-                    Text("Ultimo errore: \(msg)").font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
-                if !downloads.isEmpty {
-                    Divider()
-                    ForEach(Array(downloads)) { d in
-                        HStack(spacing: 8) {
-                            Image(systemName: "arrow.down.doc").foregroundStyle(BeamTheme.accent)
-                            Text(URL(fileURLWithPath: d.file ?? "").lastPathComponent).lineLimit(1).truncationMode(.middle)
-                            Spacer(minLength: 4)
-                            Button { store.revealFile(d.file ?? "") } label: { Image(systemName: "magnifyingglass") }
-                                .buttonStyle(.borderless).help("Mostra nel Finder")
-                        }
-                        .font(.callout)
-                    }
-                }
-            }
-            .beamPanel()
-        }
-    }
-    func count(_ n: Int, _ label: String, _ c: Color) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
-            Text("\(n)").font(.title3.weight(.semibold).monospacedDigit()).foregroundStyle(c)
-            Text(label).font(.callout).foregroundStyle(.secondary)
         }
     }
 }
