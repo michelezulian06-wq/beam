@@ -81,9 +81,10 @@ async function autoConnect() {
     if (!st.picker && direct.b) direct.startPicker(direct.b).catch(() => {});
     return;
   }
-  if (m === portSeen || st.waiting) return;
+  if (m === portSeen || st.waiting || direct.connecting) return;
   portSeen = m;
-  try { await direct.browser(); } catch (e) {}
+  /* Chrome (re)started: one request; while it is up no other one starts */
+  try { await direct.browser(true); } catch (e) {}
 }
 setInterval(() => {
   if (!direct.pickerOn() && direct.status().picker) { direct.stopPicker().catch(() => {}); return; }
@@ -926,7 +927,7 @@ async function hubOp(cmd) {
     }
     if (cmd.op === 'direct') {
       const a = cmd.action || 'status';
-      if (a === 'connect') await direct.browser();
+      if (a === 'connect') await direct.browser(true);
       if (a === 'disconnect') direct.disconnect();
       return { ok: true, result: Object.assign(direct.status(), { enabled: config().direct !== false }) };
     }

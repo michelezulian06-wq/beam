@@ -168,6 +168,33 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   const still = (await me.call('Target.getTargets', {})).targetInfos.some((t) => t.targetId === page.targetId);
   ok('beam end lets the person\'s tab go, without closing it', /ended/.test(r.out) && still, r.out);
 
+  /* a session's tab survives a hub restart: no new window, the old one is not left behind */
+  const E2 = Object.assign({}, ENV, { BEAM_SESSION: 'dt2' });
+  const beam2 = (args) => new Promise((resolve) => execFile(process.execPath, [BEAM].concat(args), { env: E2, timeout: 60000 },
+    (err, stdout, stderr) => resolve({ code: err ? err.code || 1 : 0, out: String(stdout) + String(stderr) })));
+  /* the person clicks in another tab of theirs, and a second chat works there */
+  const { targetId: t2 } = await me.call('Target.createTarget', { url: url + 'uno' });
+  const { sessionId: s2 } = await me.call('Target.attachToTarget', { targetId: t2, flatten: true });
+  await sleep(700);
+  for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+    await me.call('Input.dispatchMouseEvent', { type, x: 400, y: 300, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 }, s2);
+  }
+  await sleep(300);
+  r = await beam2(['here']);
+  const pages = async () => (await me.call('Target.getTargets', {})).targetInfos.filter((t) => t.type === 'page');
+  const before = await pages();
+  ok('a second session works in its tab', /working in the person's own tab now/.test(r.out), r.out);
+  server.kill();
+  await sleep(500);
+  server = spawn(process.execPath, [path.join(__dirname, '..', 'server', 'server.js')], { env: ENV, stdio: 'ignore' });
+  for (let i = 0; i < 50; i++) { await sleep(100); if (await hub('/health')) break; }
+  r = await beam2(['nav', url + 'due']);
+  const after = await pages();
+  ok('after a hub restart the session goes on in the same tab', after.length === before.length &&
+    after.some((t) => t.targetId === t2 && t.url === url + 'due'),
+    r.out + ' ' + after.map((t) => t.url).join(' '));
+  await beam2(['end']);
+
   console.log(fail ? `\n${fail} failed` : '\nall tests passed');
   done(fail ? 1 : 0);
 })();

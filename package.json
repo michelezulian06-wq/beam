@@ -1,6 +1,6 @@
 {
   "name": "beam-chrome",
-  "version": "1.14.5",
+  "version": "1.14.6",
   "description": "Drive Chrome as text from the terminal: read a page's structure, fill forms, click, navigate. Built for CLI agents.",
   "license": "MIT",
   "author": "darksns",
@@ -18,7 +18,7 @@
     "beam-mcp": "bin/beam-mcp"
   },
   "scripts": {
-    "test": "node test/session.test.js && node test/idle.test.js && node test/incognito.test.js && node test/agent.test.js && node test/drag.test.js && node test/visual.test.js && node test/hub.test.js && node test/mcp.test.js && node test/managed.test.js && node test/direct.test.js && node test/pagekit.test.js",
+    "test": "node test/session.test.js && node test/idle.test.js && node test/incognito.test.js && node test/agent.test.js && node test/drag.test.js && node test/visual.test.js && node test/hub.test.js && node test/mcp.test.js && node test/managed.test.js && node test/direct.test.js && node test/connect.test.js && node test/pagekit.test.js",
     "hub": "node server/server.js"
   },
   "devDependencies": {

@@ -4,7 +4,13 @@
  * person turns it on in chrome://inspect/#remote-debugging; Chrome then
  * writes DevToolsActivePort in its user data dir and asks "Allow?" on each
  * new connection. The hub opens one connection and keeps it, so the person
- * answers once per Chrome (or hub) start.
+ * answers once per Chrome (or hub) start. There is never more than one
+ * request in flight: while Chrome's question is up, every command waits on
+ * that same request (one dialog, however long it stays unanswered), and after
+ * a refusal Beam does not ask again by itself for a while. The tabs each
+ * session works in are written to ~/.beam/direct-sessions.json, so after a
+ * reconnection (or a hub restart) a session goes on in its own tab instead
+ * of opening a new window and leaving the old one behind.
  *
  * One connection sees every open profile: each is a browser context. Which
  * context is which profile is learnt once per profile: Chrome is asked to
@@ -28,7 +34,8 @@ const { userDataDir, chromeProfiles, lastUsedProfile } = require('./chrome');
 const kit = require('./pagekit');
 
 const IDLE_MS = Number(process.env.BEAM_MANAGED_IDLE_MS || 10 * 60 * 1000);
-const ALLOW_MS = 60000;
+const ALLOW_MS = Number(process.env.BEAM_ALLOW_MS || 60000);
+const RETRY_MS = Number(process.env.BEAM_DIRECT_RETRY_MS || 2 * 60 * 1000);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* the profile of the command being run, per command: commands overlap (the
@@ -41,7 +48,8 @@ class Direct extends Managed {
     super(home);
     this.port = port;
     this.b = null;
-    this.connecting = null;
+    this.connecting = null;     // the one connection request in flight, if any
+    this.failedAt = 0;          // the last refusal or failure, for the pause below
     this.waiting = false;       // the Allow dialog is up in Chrome
     this.contexts = new Map();  // profile dir -> browserContextId
     this.marks = new Map();     // marker nonce -> profile dir
@@ -73,11 +81,20 @@ class Direct extends Managed {
 
   /* --------------------------------------------------------- connection */
 
-  async browser() {
+  /* `force`: the person asked (Collega ora in the app), so the pause after a
+     refusal does not apply */
+  async browser(force) {
     if (this.b && this.b.ws.readyState === 1) return this.b;
-    if (this.connecting) return this.connecting;
-    this.connecting = this.open().finally(() => { this.connecting = null; });
-    return this.connecting;
+    if (!this.connecting) {
+      if (!force && Date.now() - this.failedAt < RETRY_MS && this.lastError) throw new Error(this.lastError);
+      this.connecting = this.open().finally(() => { this.connecting = null; });
+    }
+    /* the request stays up until the person answers; a command waits a minute for it */
+    const wait = this.connecting;
+    return Promise.race([wait, sleep(ALLOW_MS).then(() => {
+      if (this.connecting === wait) throw new Error('Chrome is asking to allow the connection: click Allow (Consenti) in Chrome, then retry');
+      return wait;
+    })]);
   }
 
   async open() {
@@ -89,21 +106,21 @@ class Direct extends Managed {
     this.waiting = true;
     let b;
     try {
-      b = await Promise.race([
-        connect('ws://127.0.0.1:' + port.trim() + p.trim()),
-        sleep(ALLOW_MS).then(() => { throw new Error('Chrome is asking to allow the connection: click Allow (Consenti) in Chrome, then retry'); })
-      ]);
+      b = await connect('ws://127.0.0.1:' + port.trim() + p.trim());
     } catch (e) {
+      this.failedAt = Date.now();
       this.lastError = String(e.message || e);
       if (/cannot reach/.test(this.lastError)) {
-        this.lastError = 'cannot reach Chrome: is it open, with remote debugging on in chrome://inspect/#remote-debugging?';
+        this.lastError = 'Chrome did not allow the connection (or is not reachable): click Collega ora in the Beam app, ' +
+          'then Allow (Consenti) in Chrome; remote debugging must be on in chrome://inspect/#remote-debugging';
       }
       throw new Error(this.lastError);
     } finally { this.waiting = false; }
+    this.failedAt = 0;
     this.lastError = null;
     b.name = 'chrome';
     b.visible = true;
-    b.sessions = new Map();
+    b.sessions = new SavedSessions(this.home);
     b.tabIds = new Map();
     b.nextTab = 1;
     b.lastUsed = Date.now();
@@ -117,8 +134,27 @@ class Direct extends Managed {
     this.watchDownloads(b, false);
     await this.downloadEvents(b, null, 'Default');
     this.b = b;
+    await this.readopt(b);
     if (this.pickerOn()) this.startPicker(b).catch(() => {});
     return b;
+  }
+
+  /* the sessions of before (this hub, or the one before a restart) go on in
+     their own tabs; marker tabs left over by an interrupted lookup close */
+  async readopt(b) {
+    let targets = [];
+    try { targets = (await b.call('Target.getTargets', {})).targetInfos; } catch (e) { return; }
+    const marker = 'http://127.0.0.1:' + this.port + '/beam-mark/';
+    for (const t of targets) {
+      if (t.type === 'page' && t.url.startsWith(marker)) { try { await b.call('Target.closeTarget', { targetId: t.targetId }); } catch (e) {} }
+    }
+    const pages = new Set(targets.filter((t) => t.type === 'page').map((t) => t.targetId));
+    for (const [name, saved] of b.sessions.stored()) {
+      if (!pages.has(saved.targetId)) continue;
+      const s = { targetId: saved.targetId, dir: saved.dir, own: !!saved.own, lastUsed: saved.lastUsed || Date.now() };
+      try { await this.attach(b, s); await this.remember(b, s); b.sessions.set(name, s); } catch (e) {}
+    }
+    b.sessions.save();
   }
 
   /* "default" over DevTools leaves the file half-saved, waiting; "allow"
@@ -288,6 +324,7 @@ class Direct extends Managed {
       if (s.own) { try { await b.call('Target.closeTarget', { targetId: s.targetId }); } catch (e) {} }
       b.sessions.delete(name);
     }
+    b.sessions.save();
   }
 
   /* ----------------------------------------------------------- profiles */
@@ -491,6 +528,26 @@ class Direct extends Managed {
       Object.assign(r, { profile: profileName(this.dir), direct: true });
     }
     return r;
+  }
+}
+
+/* b.sessions, written to disk on every change (and on reap, for lastUsed).
+   Incognito sessions are not kept: their cookie jar goes with the hub. */
+class SavedSessions extends Map {
+  constructor(home) {
+    super();
+    this.file = path.join(home, 'direct-sessions.json');
+  }
+  stored() {
+    try { return Object.entries(JSON.parse(fs.readFileSync(this.file, 'utf8'))); } catch (e) { return []; }
+  }
+  set(k, v) { super.set(k, v); this.save(); return this; }
+  delete(k) { const r = super.delete(k); this.save(); return r; }
+  save() {
+    if (!this.file) return;
+    const out = {};
+    for (const [k, s] of this) if (!s.incognito) out[k] = { targetId: s.targetId, dir: s.dir, own: !!s.own, lastUsed: s.lastUsed };
+    try { fs.writeFileSync(this.file + '.tmp', JSON.stringify(out)); fs.renameSync(this.file + '.tmp', this.file); } catch (e) {}
   }
 }
 

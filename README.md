@@ -254,8 +254,11 @@ bash app/build.sh        # → /Applications/Beam.app
   `chrome://inspect/#remote-debugging` (Chrome 144+). The hub then drives your
   own Chrome over DevTools — every profile, your logins, real clicks and keys,
   dialogs, network log, background screenshots. Chrome asks "Allow?" once per
-  Chrome or hub start, and shows its "controlled by automated software" bar
-  while connected. A profile is told apart by opening a marker page of the
+  Chrome or hub start (there is never more than one question up: commands
+  wait on it, and after a refusal Beam asks again only from Collega ora or
+  when Chrome restarts), and shows its "controlled by automated software" bar
+  while connected. Each session's tab is kept in `~/.beam/direct-sessions.json`,
+  so after a reconnection it goes on in the same tab. A profile is told apart by opening a marker page of the
   hub in it; `profileMap` gives Beam names to Chrome profiles.
 - **Chats**: write to Claude from the app, as many chats as you like, each a
   tab in the sidebar (⌘N new, ⌘⇧] / ⌘⇧[ next / previous, ⌘⇧W close) with its
