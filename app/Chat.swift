@@ -346,7 +346,8 @@ final class ChatSession: ObservableObject, Identifiable {
     func ensureProcess() -> Bool {
         lastUsed = Date()
         let args = launchArgs()
-        let key = ([cwd, profile] + args).joined(separator: "\u{1}")
+        /* epoch: un connettore acceso o spento in Beam riavvia il processo */
+        let key = ([cwd, profile, String(Connectors.shared.epoch)] + args).joined(separator: "\u{1}")
         if let p = proc, p.isRunning {
             if procKey == key || running { return true }
             closeProcess()
@@ -553,6 +554,7 @@ final class ChatSession: ObservableObject, Identifiable {
             }
         case "system":
             if let s = j["session_id"] as? String { claudeSession = s }
+            if j["subtype"] as? String == "init", let tl = j["tools"] as? [String] { Connectors.shared.noteTools(tl) }
             if j["subtype"] as? String == "init", let m = j["model"] as? String {
                 modelUsed = m
                 /* la finestra di contesto del modello, imparata da una risposta di prima:
@@ -731,6 +733,12 @@ final class Chats: ObservableObject {
     }
 
     func stopAll() { for c in list where c.running { c.stop() } }
+
+    /* connettori cambiati: le chat ferme ripartono subito, quelle al lavoro dopo la risposta */
+    func applyConnectors() {
+        for c in list where c.isWarm && !c.running { c.closeProcess() }
+        if case .chat(let id) = Store.shared.nav, let c = list.first(where: { $0.id == id }) { c.prewarm() }
+    }
 
     /* all'uscita: ogni Claude Code acceso si spegne con l'app */
     func closeAll() { for c in list { c.closeProcess() } }

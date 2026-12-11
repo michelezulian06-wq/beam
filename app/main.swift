@@ -218,6 +218,7 @@ enum Shell {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: exe)
         p.arguments = args
+        p.standardInput = FileHandle.nullDevice
         let o = Pipe(), e = Pipe()
         p.standardOutput = o
         p.standardError = e
@@ -925,9 +926,9 @@ enum Snapshot {
         }
         guard let w = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.frame.width > 500 }) else { NSApp.terminate(nil); return }
         w.setContentSize(NSSize(width: 1320, height: 860))
-        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("profili", Nav.profiles)] {
+        for (name, nav) in [("panoramica", Nav.overview), ("chat", Nav.chat(demo.id)), ("profili", Nav.profiles), ("connettori", Nav.connectors)] {
             Store.shared.nav = nav
-            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            try? await Task.sleep(nanoseconds: name == "connettori" ? 35_000_000_000 : 1_800_000_000)
             /* le finestre della propria app si leggono senza permessi */
             typealias Grab = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
             guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { continue }
@@ -1114,7 +1115,7 @@ struct EventRow: View {
 // MARK: - Finestra principale
 
 enum Nav: Hashable {
-    case overview, chat(UUID), profiles, activity, credentials
+    case overview, chat(UUID), profiles, activity, credentials, connectors
 }
 
 struct RootView: View {
@@ -1182,6 +1183,7 @@ struct RootView: View {
                     Label("Profili", systemImage: "person.2").tag(Nav.profiles)
                     Label("Cronologia", systemImage: "clock.arrow.circlepath").tag(Nav.activity)
                     Label("Credenziali", systemImage: "key").tag(Nav.credentials)
+                    Label("Connettori", systemImage: "point.3.connected.trianglepath.dotted").tag(Nav.connectors)
                 }
             }
             .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
@@ -1319,6 +1321,7 @@ struct RootView: View {
         case .profiles: ProfilesView().navigationTitle("Profili")
         case .activity: ActivityView().navigationTitle("Cronologia")
         case .credentials: CredentialsView().navigationTitle("Credenziali")
+        case .connectors: ConnectorsView().navigationTitle("Connettori")
         }
     }
 }
