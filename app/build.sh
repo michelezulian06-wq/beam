@@ -38,7 +38,17 @@ cat > "$APP/Contents/Info.plist" <<PL
 <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
 </dict></plist>
 PL
-codesign --force --deep -s - "$APP"
+# Firma con un certificato fisso se c'è ("Beam Local Signing" nel portachiavi
+# login): macOS lega i permessi (Accesso completo al disco, cartelle) a
+# identificativo + certificato, e restano dopo ogni ricompilazione. Con la firma
+# ad-hoc li lega all'impronta del binario: ogni build li perde.
+SIGN_ID="${BEAM_SIGN_ID:-Beam Local Signing}"
+if security find-identity -p codesigning | grep -q "\"$SIGN_ID\""; then
+  codesign --force --deep -s "$SIGN_ID" "$APP"
+else
+  echo "Attenzione: certificato \"$SIGN_ID\" non trovato, firma ad-hoc (i permessi di macOS andranno ridati dopo ogni build)"
+  codesign --force --deep -s - "$APP"
+fi
 
 if [ "$1" = "--no-install" ]; then echo "Compilata in app/$APP"; exit 0; fi
 pkill -x Beam || true
