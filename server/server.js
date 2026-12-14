@@ -32,6 +32,8 @@ const { Managed } = require('./managed');
 const { Direct, profileName } = require('./direct');
 
 const VERSION = require(path.join(__dirname, '..', 'package.json')).version;
+const BUILD = require('./build').hubHash();
+const STARTED = Date.now();
 const PORT = Number(process.env.BEAM_PORT || 8777);
 const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const EXT_ID = process.env.BEAM_EXTENSION_ID || '';
@@ -45,6 +47,7 @@ let seq = 0;
 
 const managed = new Managed(HOME);
 const direct = new Direct(HOME, PORT);
+const say = direct.say;
 
 /* a download that ended shows up in the app's timeline, with its file */
 function downloadEvent(rec) {
@@ -165,6 +168,9 @@ function logEnd(ev, out) {
   ev.ms = Date.now() - ev.t;
   ev.status = out && out.ok ? 'ok' : 'error';
   if (out && !out.ok) ev.error = String(out.error || '').slice(0, 300);
+  /* the log keeps what went wrong or took long, not every command */
+  if (ev.status === 'error') say('✗ ' + ev.op + ' [' + ev.session + (ev.profile ? ' · ' + ev.profile : '') + '] ' + ev.what.slice(0, 120) + ' → ' + ev.error);
+  else if (ev.ms > 20000) say('slow ' + ev.op + ' [' + ev.session + '] ' + ev.ms + ' ms');
   const r = out && out.result;
   if (r && typeof r === 'object' && !Array.isArray(r)) {
     if (r.url && /^(open|nav|reload|back|forward|info)$/.test(ev.op)) ev.url = String(r.url).slice(0, 300);
@@ -1048,7 +1054,7 @@ const server = http.createServer((req, res) => {
 
   if (req.url === '/health') {
     const all = live();
-    return json(res, 200, { ok: true, version: VERSION, connected: all.length > 0, browser: all.length ? all[0].info : null,
+    return json(res, 200, { ok: true, version: VERSION, build: BUILD, connected: all.length > 0, browser: all.length ? all[0].info : null,
       profiles: profiles(), pid: process.pid, port: PORT });
   }
   /* the Beam app's dashboard: one poll gets everything */
@@ -1056,7 +1062,7 @@ const server = http.createServer((req, res) => {
     if (req.headers['x-beam-app']) appSeen = Date.now();
     const all = live();
     return json(res, 200, {
-      ok: true, version: VERSION, pid: process.pid, port: PORT, connected: all.length > 0,
+      ok: true, version: VERSION, build: BUILD, started: STARTED, pid: process.pid, port: PORT, connected: all.length > 0,
       profiles: allProfiles(),
       approvals: [...approvals.values()].map((a) => ({ id: a.id, t: a.t, session: a.session, profile: a.profile, op: a.op, label: a.label, what: a.what,
         kind: a.kind, url: a.url })),
@@ -1127,9 +1133,27 @@ setInterval(() => {
 
 server.listen(PORT, '127.0.0.1', () => {
   process.stdout.write('beam server on 127.0.0.1:' + PORT + '\n');
+  say('hub ' + VERSION + ' (build ' + BUILD + ') started, pid ' + process.pid + ', node ' + process.version + ', ' + __dirname);
   autoConnect();
 });
 server.on('error', (e) => {
   process.stderr.write('beam server: ' + e.message + '\n');
+  say('cannot listen on ' + PORT + ': ' + e.message);
+  /* another hub has the port: not a crash, launchd must not keep retrying */
+  process.exit(e.code === 'EADDRINUSE' ? 0 : 1);
+});
+
+/* stopped on purpose (beam server --stop, the app, launchd): a clean exit,
+   which launchd does not restart. A crash is logged and exits 1: launchd
+   starts a new hub, and the relay keeps Chrome meanwhile. */
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => { say('hub stopped (' + sig + ')'); process.exit(0); });
+}
+process.on('uncaughtException', (e) => {
+  say('crash: ' + (e && e.stack || e));
   process.exit(1);
+});
+process.on('unhandledRejection', (e) => {
+  /* a promise nobody waited for: logged, the hub goes on */
+  say('unhandled rejection: ' + (e && e.stack || e));
 });

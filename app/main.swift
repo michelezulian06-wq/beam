@@ -126,6 +126,7 @@ struct Pick: Decodable, Identifiable, Hashable {
 
 struct HubState: Decodable, Equatable {
     var version: String
+    var build: String?
     var pid: Int
     var port: Int
     var connected: Bool
@@ -334,7 +335,7 @@ final class Store: ObservableObject {
     @Published var hubDown = false
     /// un hub acceso ma di una versione che non ha /state (es. la 1.8.0 del plugin)
     @Published var oldHub: String?
-    @Published var lastError: String?
+    @Published var lastError: String? { didSet { if let e = lastError, e != oldValue { AppLog.write("errore: \(e)") } } }
     @Published var sessions: [SessionRow] = []
     @Published var chromeProfiles: [ChromeProfile] = []
     @Published var credentials: [Credential] = []
@@ -391,9 +392,27 @@ final class Store: ObservableObject {
     var defaultTarget: BeamProfile? {
         chromeCards.first { $0.isDefault == true } ?? chromeCards.first ?? managedProfiles.first
     }
+    /* il codice dell'hub acceso non è quello dell'app: conta l'impronta del codice
+       (build.json), il numero di versione solo se manca */
     var versionMismatch: Bool {
-        guard let s = state, let b = Paths.bundledVersion else { return false }
+        guard let s = state else { return false }
+        if let mine = Paths.bundledBuild, let theirs = s.build { return mine != theirs }
+        guard let b = Paths.bundledVersion else { return false }
         return s.version != b
+    }
+    private var autoRestartTried: String?
+
+    /* hub vecchio e nessuno lo sta usando: si sostituisce da solo. Chrome non
+       richiede «Consenti», il collegamento lo tiene il relay */
+    private func replaceStaleHub() {
+        guard versionMismatch, let s = state, !startingHub, !Paths.dryRun else { return }
+        let key = "\(s.pid)-\(Paths.bundledBuild ?? "")"
+        guard autoRestartTried != key else { return }
+        let busyHub = !s.approvals.isEmpty || s.events.contains { $0.status == "running" || $0.status == "waiting" }
+        guard !busyHub, Chats.shared.running.isEmpty else { return }
+        autoRestartTried = key
+        AppLog.write("hub \(s.version) build \(s.build ?? "?") ≠ app build \(Paths.bundledBuild ?? "?"): lo sostituisco")
+        Task { await restartHub() }
     }
 
     func start() {
@@ -418,6 +437,7 @@ final class Store: ObservableObject {
                     Task { await self.pollSessions(); self.pollingSessions = false }
                 }
                 if tick % 30 == 0 { Task { await self.pollChrome() } }
+                if tick % 5 == 2 { Updater.shared.check(); self.replaceStaleHub() }
                 tick += 1
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -488,10 +508,12 @@ final class Store: ObservableObject {
         defer { startingHub = false }
         guard let server = Paths.server else { lastError = "Copia di Beam non trovata nell'app: ricompila con build.sh"; return }
         guard let node = Paths.node(configured: nodePath) else { lastError = "Node non trovato: indicalo nelle Impostazioni"; return }
-        // staccato dall'app: l'hub resta acceso anche se chiudi Beam, come quando lo avvia la CLI
-        let cmd = "nohup '\(node)' '\(server.path)' >/dev/null 2>&1 &"
-        Shell.run("/bin/zsh", ["-c", cmd])
-        for _ in 0..<30 {
+        _ = server
+        /* sotto launchd, da una copia in ~/.beam/runtime: resta acceso se chiudi Beam,
+           riparte da solo se si blocca, e un aggiornamento dell'app non gli toglie i file */
+        let node2 = node
+        if let e = await Task.detached(operation: { HubService.start(node: node2) }).value { lastError = e; return }
+        for _ in 0..<40 {
             try? await Task.sleep(nanoseconds: 150_000_000)
             if await hub.health() != nil {
                 lastError = nil
@@ -1513,6 +1535,7 @@ extension SettingsView {
 struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var loginItem = LoginItem.enabled
+    @State private var exporting = false
     @State private var nodeFound = ""
 
     @State private var diskFull = DiskAccess.full
@@ -1590,7 +1613,10 @@ struct SettingsView: View {
 
             SwiftUI.Section("Hub") {
                 LabeledContent("Stato", value: store.hubDown ? "spento" : store.oldHub != nil ? "acceso · v\(store.oldHub!) (vecchio, senza pannello)" : "acceso · v\(store.state?.version ?? "?") · pid \(store.state?.pid ?? 0) · porta \(store.state?.port ?? 0)")
-                LabeledContent("Versione nell'app", value: Paths.bundledVersion ?? "—")
+                LabeledContent("Versione nell'app", value: "\(Paths.bundledVersion ?? "—") · build \(Paths.appBuild) · hub \(Paths.bundledBuild ?? "—")")
+                if let b = store.state?.build {
+                    LabeledContent("Codice dell'hub acceso", value: b == Paths.bundledBuild ? "\(b) · uguale all'app" : "\(b) · diverso: si aggiorna quando è libero")
+                }
                 HStack {
                     TextField("Percorso di node (vuoto = automatico)", text: $store.nodePath)
                         .onSubmit { store.saveConfig(); nodeFound = Paths.node(configured: store.nodePath) ?? "non trovato" }
@@ -1601,6 +1627,27 @@ struct SettingsView: View {
                     Spacer()
                     Button("Riavvia hub") { Task { await store.startOrReplaceHub() } }
                 }
+            }
+
+            SwiftUI.Section {
+                HStack {
+                    Button("Apri la cartella dei registri") {
+                        try? FileManager.default.createDirectory(at: Paths.logs, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(Paths.logs)
+                    }
+                    Spacer()
+                    Button(exporting ? "Preparo…" : "Esporta diagnostica") {
+                        exporting = true
+                        Task { @MainActor in
+                            if let z = Diagnostics.export() { store.revealFile(z.path); store.say("Diagnostica sulla Scrivania") }
+                            else { store.lastError = "Non sono riuscito a creare lo zip della diagnostica" }
+                            exporting = false
+                        }
+                    }.disabled(exporting)
+                }
+            } header: { Text("Diagnostica") } footer: {
+                Text("I registri (hub, relay, app) stanno in ~/.beam/logs e tengono errori, avvii e collegamenti, non il contenuto delle pagine. Lo zip aggiunge versioni e stato; niente password né chat.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
 
             SwiftUI.Section("App") {

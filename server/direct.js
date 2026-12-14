@@ -30,6 +30,8 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { AsyncLocalStorage } = require('async_hooks');
 const { Managed, connect } = require('./managed');
+const { relaySocket } = require('./relay');
+const { log } = require('./log');
 const { userDataDir, chromeProfiles, lastUsedProfile } = require('./chrome');
 const kit = require('./pagekit');
 
@@ -47,6 +49,7 @@ class Direct extends Managed {
   constructor(home, port) {
     super(home);
     this.port = port;
+    this.say = log(home, 'hub');
     this.b = null;
     this.connecting = null;     // the one connection request in flight, if any
     this.failedAt = 0;          // the last refusal or failure, for the pause below
@@ -109,8 +112,16 @@ class Direct extends Managed {
     this.waiting = true;
     let b;
     try {
-      b = await connect('ws://127.0.0.1:' + port.trim() + p.trim());
+      const url = 'ws://127.0.0.1:' + port.trim() + p.trim();
+      /* through the relay, which keeps the connection when the hub restarts;
+         straight to Chrome if the relay cannot start */
+      let sock = null;
+      try { sock = await relaySocket(this.home, url); } catch (e) { sock = null; }
+      b = await connect(url, sock || undefined);
+      this.say(sock ? (sock.reused ? 'Chrome: same connection through the relay (no Allow asked)' : 'Chrome: new connection through the relay')
+        : 'Chrome: direct connection (no relay)');
     } catch (e) {
+      this.say('Chrome connection failed: ' + (e.message || e));
       this.failedAt = Date.now();
       this.lastError = String(e.message || e);
       if (/cannot reach/.test(this.lastError)) {
@@ -174,7 +185,10 @@ class Direct extends Managed {
   }
 
   disconnect() {
-    if (this.b) { try { this.b.ws.close(); } catch (e) {} }
+    if (this.b) {
+      /* through the relay, Scollega drops Chrome there too */
+      try { if (this.b.ws.closeChrome) this.b.ws.closeChrome(); else this.b.ws.close(); } catch (e) {}
+    }
     this.b = null;
     this.contexts.clear();
   }

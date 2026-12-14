@@ -1246,9 +1246,10 @@ async function download(url, name, mime) {
 
 /* A small CDP client over Node's own WebSocket: calls by id, events by
    method (and flat session id). */
-function connect(url) {
+/* `sock`: a ready-made WebSocket look-alike (the relay's), else a real one to url */
+function connect(url, sock) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = sock || new WebSocket(url);
     const pending = new Map();
     const listeners = [];
     let seq = 0;

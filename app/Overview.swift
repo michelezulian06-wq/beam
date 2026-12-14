@@ -48,13 +48,17 @@ struct OverviewView: View {
 /* hub spento o di un'altra versione: prima di tutto il resto */
 struct HubWarning: View {
     @EnvironmentObject var store: Store
+    @ObservedObject var updater = Updater.shared
     var body: some View {
         if store.hubDown {
             warn("bolt.slash.fill", .red, "L'hub non risponde: Claude non può usare il browser.", "Avvia hub") { Task { await store.startOrReplaceHub() } }
         } else if let old = store.oldHub {
             warn("arrow.triangle.2.circlepath", .orange, "È acceso l'hub v\(old) del plugin; l'app vuole la v\(Paths.bundledVersion ?? "?").", "Usa la v\(Paths.bundledVersion ?? "?")") { Task { await store.restartHub() } }
         } else if store.versionMismatch, let s = store.state {
-            warn("arrow.triangle.2.circlepath", .orange, "È acceso l'hub v\(s.version), l'app porta la v\(Paths.bundledVersion ?? "?").", "Riavvia") { Task { await store.restartHub() } }
+            warn("arrow.triangle.2.circlepath", .orange, "L'hub acceso (v\(s.version)) ha un codice diverso dall'app: si aggiorna da solo appena è libero.", "Aggiorna ora") { Task { await store.restartHub() } }
+        }
+        if let v = updater.ready {
+            warn("arrow.down.app.fill", BeamTheme.accent, "Beam \(v) è pronta: si installa da sola quando le chat sono ferme e non stai usando Beam.", "Installa ora") { updater.apply() }
         }
     }
     func warn(_ icon: String, _ c: Color, _ text: String, _ button: String, _ action: @escaping () -> Void) -> some View {

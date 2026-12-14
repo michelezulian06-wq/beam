@@ -83,6 +83,8 @@ function hub(pathname, body, headers) {
 let chrome = null, server = null;
 const done = (code) => {
   try { server && server.kill(); } catch (e) {}
+  /* the relay this test started */
+  try { const s = require('net').createConnection(path.join(HOME, 'relay.sock')); s.on('error', () => {}); s.on('connect', () => s.end('{"relay":"quit"}\n')); } catch (e) {}
   try { chrome && chrome.kill('SIGKILL'); } catch (e) {}
   site.close();
   setTimeout(() => { try { fs.rmSync(HOME, { recursive: true, force: true }); } catch (e) {} process.exit(code); }, 300);
@@ -193,6 +195,9 @@ process.on('uncaughtException', (e) => { console.log('✗ ' + e.message); done(1
   ok('after a hub restart the session goes on in the same tab', after.length === before.length &&
     after.some((t) => t.targetId === t2 && t.url === url + 'due'),
     r.out + ' ' + after.map((t) => t.url).join(' '));
+  const hubLog = fs.readFileSync(path.join(HOME, 'logs', 'hub.log'), 'utf8');
+  ok('the restarted hub gets the same Chrome connection back from the relay (no new Allow)',
+    /same connection through the relay/.test(hubLog), hubLog.slice(-600));
   await beam2(['end']);
 
   console.log(fail ? `\n${fail} failed` : '\nall tests passed');
