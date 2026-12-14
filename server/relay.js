@@ -33,7 +33,7 @@ const SOCK = path.join(HOME, 'relay.sock');
 /* with no hub: Chrome kept this long, then the relay ends */
 const ORPHAN_MS = Number(process.env.BEAM_RELAY_ORPHAN_MS || 2 * 60 * 60 * 1000);
 /* with no hub and no Chrome connection */
-const IDLE_MS = Number(process.env.BEAM_RELAY_IDLE_MS || 10 * 60 * 1000);
+const IDLE_MS = Number(process.env.BEAM_RELAY_IDLE_MS || (process.env.BEAM_CHROME_DATA ? 20000 : 10 * 60 * 1000));
 
 function sockPath(home) { return path.join(home || HOME, 'relay.sock'); }
 
@@ -177,6 +177,8 @@ function runRelay() {
   }
 
   setInterval(() => {
+    /* its folder is gone (a test's, or ~/.beam removed): nobody can reach it */
+    if (!fs.existsSync(SOCK)) { dropChrome('socket removed'); return shutdown(); }
     if (client) return;
     const alone = Date.now() - lonelySince;
     if (chrome && alone > ORPHAN_MS) { dropChrome('no hub for ' + Math.round(alone / 60000) + ' min'); }
